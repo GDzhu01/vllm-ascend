@@ -21,6 +21,7 @@ import pytest
 import torch
 import vllm.distributed as vllm_distributed
 from vllm.config import CUDAGraphMode
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
@@ -1670,6 +1671,38 @@ def test_a5_async_plans_use_real_lengths_and_first_consumption_order(builders, m
         if addresses is not None:
             assert current == addresses
         addresses = current
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch, draft):
+    fixture = builders(max_seqs=4)["swa"]
+    config = fixture.vllm_config
+    config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41)
+    config.model_config.hf_text_config.compress_ratios = [0, 2, 1]
+    cls = dsa_v41.AscendDSAV41MetadataBuilder if draft else dsa_v41.AscendDSAV41SWAMetadataBuilder
+    builder = cls(fixture.kv_cache_spec, fixture.layer_names, config, torch.device("cpu"))
+    builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    build_rows = Mock()
+    monkeypatch.setattr(builder, "_build_flashmla_decode_rows", build_rows)
+    monkeypatch.setattr(
+        dsa_v41,
+        "build_dspark_swa_indices",
+        lambda *args, **kwargs: (
+            torch.zeros((args[6], 1, 4), dtype=torch.int32),
+            torch.full((args[6], 1), 4, dtype=torch.int32),
+        ),
+    )
+
+    common = _batch(2, 0, "decode").local.replace(causal=not draft, pcp_context=None)
+    with builder.defer_device_metadata(in_graph=True):
+        result = builder.build(0, common, full_graph_mode=True)
+    assert result.a5_smla_plans is None
+    assert result.smla_metadata is None
+    assert not builder.take_device_metadata_tasks()
+    assert result.flat_slot_mapping is not None
+    build_rows.assert_called_once_with(result, full_graph=True)
 
 
 @pytest.mark.parametrize("in_graph", [False, True])

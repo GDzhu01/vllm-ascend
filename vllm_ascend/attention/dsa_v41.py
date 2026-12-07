@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -1702,6 +1703,12 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         max_ori_seq_len: int,
         **kwargs,
     ) -> None:
+        # Native FlashMLA reads the sparse row indices and lengths directly
+        # for both target attention and the noncausal DSpark SWA.
+        attention_config = getattr(self.vllm_config, "attention_config", None)
+        if getattr(attention_config, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+            return
+
         text_config = self.vllm_config.model_config.hf_text_config
         n_local_heads = int(
             kwargs.get(
