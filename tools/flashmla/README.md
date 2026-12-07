@@ -25,33 +25,29 @@ Use that setting on both prefill and decode when transferring KV between instanc
 
 ## Precompiling projection kernels for releases
 
-On an Ascend 950 builder with the same CANN compiler and device configuration as
-the serving pods, source CANN and install the DeepGEMM build prerequisites with
-`bash tools/deepgemm/install_build_deps.sh` and
-`python -m pip install -r tools/deepgemm/requirements-build.txt`. Install the
-`flashmla` extra dependencies and run:
+An Ascend 950 native build with a visible NPU precompiles the FlashMLA
+DeepGEMM projections by default. Use a builder with the same CANN compiler
+and device configuration as the serving pods. Source CANN, install the
+DeepGEMM build prerequisites and the `flashmla` extra dependencies in the
+build environment, then build and check the wheel:
 
 ```bash
-python setup.py build_ext --precompile-flashmla-projections bdist_wheel
+python -m pip wheel --no-build-isolation --no-deps -w dist .
 python tools/flashmla/verify_install.py --wheel dist/<wheel>.whl --require-projection-cache
 ```
 
-The build compiles C2 BF16 score/KV for token rows 1–8192, the FP8 Q-A/SWA KV
-GEMM for padded Decode rows 32–1024 in steps of 32, and fused Decode WoA/WoB
-for tile sizes 16–256 in steps of 16. It verifies the cache in a
-fresh process before packaging. A wheel built without an attached NPU can be
-installed into the intended release image and populated on the deployment-class
-builder by running `tools/deepgemm/precompile_flashmla.py /path/to/vllm_ascend`.
-Precompilation covers the DeepGEMM projections. TileLang and Triton kernels
-retain their own compilation paths.
+The build compiles these kernels and checks every supported shape in a fresh
+cache-only process before packaging:
 
-At startup the FlashMLA backend checks input projection caches with
-compilation disabled. Decode checks the combined Q-A/SWA KV projection through 1024 rows.
-Prefill checks it independently through 16384 rows and uses the same packed
-weights with its existing activation quantizer. C2 checks its combined score/KV
-projection through 16384 rows for both phases. These projections use the
-standard path if their cache is incomplete, the configuration differs, or the
-input exceeds the verified range.
+- C2 BF16 score/KV for rows 1–16384.
+- Padded Decode Q-A/SWA KV for rows 32–1024 and Prefill Q-A/SWA KV for rows
+  32–16384, in steps of 32.
+- Fused Decode WoA/WoB for tile sizes 16–256 in steps of 16.
+
+Builds without an attached NPU produce wheels without this cache. To populate
+the cache in an installed package on a deployment-class builder, run
+`tools/deepgemm/precompile_flashmla.py /path/to/vllm_ascend`. TileLang and Triton
+kernels retain their own compilation paths.
 
 Fused WoA/WoB is required only on a PD-disaggregated D worker using
 `FLASHMLA_MEGA_ATTN_DSV41` with `scheduler_config.recompute_scheduler_enable`

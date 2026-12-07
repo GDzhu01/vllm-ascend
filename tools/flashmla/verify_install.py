@@ -29,11 +29,16 @@ def verify_wheel(wheel: Path, require_projection_cache: bool = False) -> None:
         root = "vllm_ascend/third_party"
         if not any(name.startswith(f"{root}/deep_gemm/_C") and name.endswith(".so") for name in members):
             raise RuntimeError(f"Bundled DeepGEMM extension missing from {wheel}")
-        if require_projection_cache:
-            for kernel in ("bf16_gemm", "fp8_gemm", "v41f_wv_o_proj"):
-                prefix = f"{root}/flashmla_projection_cache/cache/{kernel}."
-                if not any(name.startswith(prefix) and name.endswith("/.committed") for name in members):
-                    raise RuntimeError(f"FlashMLA projection cache for {kernel} missing from {wheel}")
+        kernels = ("bf16_gemm", "fp8_gemm", "v41f_wv_o_proj") if require_projection_cache else ()
+        for kernel in kernels:
+            prefix = f"{root}/flashmla_projection_cache/cache/{kernel}."
+            if not any(
+                name.startswith(prefix)
+                and name.endswith("/.committed")
+                and name.removesuffix(".committed") + "kernel.o" in members
+                for name in members
+            ):
+                raise RuntimeError(f"FlashMLA projection cache for {kernel} missing from {wheel}")
     print(f"Verified FlashMLA artifacts in {wheel}")
 
 

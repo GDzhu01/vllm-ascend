@@ -45,6 +45,7 @@ def build(package_dir):
     vendor = package_dir / "third_party"
     with tempfile.TemporaryDirectory(prefix="flashmla-projections-", dir=vendor) as temp:
         cache_dir = Path(temp) / "projection_cache"
+        cache_dir.mkdir()
         command = [sys.executable, str(Path(__file__).resolve()), str(package_dir), "--cache-dir", str(cache_dir)]
         subprocess.run(command, check=True)
         subprocess.run([*command, "--verify"], check=True)

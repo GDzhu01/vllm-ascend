@@ -22,6 +22,7 @@ import logging
 import os
 import subprocess
 import sys
+from pathlib import Path
 from sysconfig import get_paths
 
 from setuptools import Command, Extension, find_packages, setup
@@ -408,7 +409,7 @@ class cmake_build_ext(build_ext):
             shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
             print(f"Copy: {src_cann_ops_custom} -> {dst_cann_ops_custom}")
 
-        if self.precompile_flashmla_projections:
+        if self.precompile_flashmla_projections or has_ascend_device:
             subprocess.check_call(
                 [
                     sys.executable,
@@ -416,6 +417,8 @@ class cmake_build_ext(build_ext):
                     os.path.abspath(os.path.join(self.build_lib, "vllm_ascend")),
                 ]
             )
+        elif build_deepgemm:
+            logger.warning("Building without an attached Ascend device. FlashMLA projection cache will not be bundled.")
 
     def copy_extensions_to_source(self):
         super().copy_extensions_to_source()
@@ -465,10 +468,14 @@ build_deepgemm = (
     envs.COMPILE_CUSTOM_KERNELS
     and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
 )
+has_ascend_device = build_deepgemm and any(device.is_char_device() for device in Path("/dev").glob("davinci[0-9]*"))
+flashmla_requires = ["tilelang==0.1.15", "apache-tvm-ffi==0.1.12"]
 native_build_requires = []
 if build_deepgemm:
     with open(os.path.join(ROOT_DIR, "tools", "deepgemm", "requirements-build.txt"), encoding="utf-8") as requirements:
         native_build_requires = requirements.read().splitlines()
+    if has_ascend_device:
+        native_build_requires.extend(flashmla_requires)
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules = [CMakeExtension(name="vllm_ascend.vllm_ascend_C")]
 
@@ -552,7 +559,7 @@ setup(
     setup_requires=native_build_requires,
     ext_modules=ext_modules,
     cmdclass=cmdclass,
-    extras_require={"flashmla": ["tilelang==0.1.15", "apache-tvm-ffi==0.1.12"]},
+    extras_require={"flashmla": flashmla_requires},
     entry_points={
         "vllm.platform_plugins": ["ascend = vllm_ascend:register"],
         "vllm.general_plugins": [
