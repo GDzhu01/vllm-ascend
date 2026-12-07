@@ -8,12 +8,14 @@ import torch
 
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch, flush_swa_groups
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
     build_row_owner,
     build_swa_rows,
     map_long_rows,
 )
+from vllm_ascend.ops.triton.build_window_indices import build_window_indices_triton
 
 
 @pytest.mark.parametrize("page_size", [64, 128])
@@ -59,6 +61,67 @@ def test_flashmla_decode_rows_match_physical_pages_and_pad(page_size):
     torch.testing.assert_close(metadata.flashmla_row_owner, npu([0, 0, 1, 2, -1]))
     long_slots = map_long_rows(logical, lengths, metadata, page_size, positions.numel())
     torch.testing.assert_close(long_slots, rows[0])
+
+
+@pytest.mark.parametrize("requests,slot_dtype", [(8, torch.int64), (64, torch.int32), (256, torch.int32)])
+def test_batched_flashmla_swa_matches_independent_groups_on_replay(requests, slot_dtype):
+    device = torch.device("npu")
+    width = 128
+    tokens = requests * 4
+    token_ids = torch.arange(tokens, dtype=torch.int32, device=device)
+    positions = 124 + token_ids % 133
+    starts = torch.arange(requests + 1, dtype=torch.int32, device=device) * 4
+    logical, lengths = build_window_indices_triton(positions, width)
+    entries = []
+    for group in range(10):
+        pages = torch.full((requests, 3), group * 4 + 1, dtype=torch.int32, device=device)
+        pages[:, 1] += 1
+        pages[::3, 1] = 0
+        req = SimpleNamespace(
+            causal=True,
+            num_prefills=0,
+            replay_seq_lens=None,
+            storage_block_size=width,
+            num_input_tokens=tokens,
+            num_reqs=requests,
+            positions=positions,
+            query_start_loc=starts,
+            flat_slot_mapping=(token_ids + group * width).to(slot_dtype),
+            block_table=pages,
+            ori_sparse_indices=logical,
+            ori_topk_length=lengths,
+            flashmla_long_topk=512,
+        )
+        builder = SimpleNamespace(
+            _window_size=width, common_v41_batch_metadata={"a5-causal-swa:w128": (logical, lengths)}
+        )
+        assert can_batch(req, builder)
+        assert not can_batch(SimpleNamespace(**(vars(req) | {"replay_seq_lens": lengths})), builder)
+        assert not can_batch(SimpleNamespace(**(vars(req) | {"causal": False})), builder)
+        entries.append((builder, req, allocate_swa_rows(positions, width, tokens), torch.empty_like(token_ids)))
+
+    flush_swa_groups(entries)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        consumed = [tuple(t.clone() for t in (*rows, writes)) for _, _, rows, writes in entries]
+
+    for active_tokens in (tokens, tokens - 1, 0):
+        starts.clamp_max_(active_tokens)
+        positions.add_(1)
+        build_window_indices_triton(positions, width, indices_output=logical, lengths_output=lengths)
+        for _, req, _, _ in entries:
+            req.block_table.add_(101)
+            req.block_table[::3, 1] = 0
+            req.flat_slot_mapping[::7] = -1
+        flush_swa_groups(entries)
+        graph.replay()
+        for (_, req, _, _), output in zip(entries, consumed):
+            expected = allocate_swa_rows(positions, width, tokens)
+            write_slots = torch.empty_like(token_ids)
+            build_swa_rows(req, logical, lengths, positions, 512, expected, write_slots=write_slots)
+            for got, want in zip(output, (*expected, write_slots)):
+                torch.testing.assert_close(got, want)
 
 
 def test_dspark_flashmla_graph_reads_refreshed_swa_rows():

@@ -1257,7 +1257,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._build_flashmla_decode_rows(req, full_graph=kwargs.get("full_graph_mode", False))
         return req
 
-    def _build_flashmla_decode_rows(self, req: AscendDSAV41Metadata, *, full_graph: bool) -> None:
+    def _build_flashmla_decode_rows(
+        self, req: AscendDSAV41Metadata, *, full_graph: bool, swa_groups: list | None = None
+    ) -> None:
         if (
             getattr(self.kv_cache_spec, "cache_dtype_str", None) != "dsv41_flashmla_swa_fp8_e8m0"
             or not self._supports_device_ops
@@ -1270,6 +1272,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         ):
             return
 
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch
         from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import allocate_swa_rows, build_swa_rows
 
         req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
@@ -1300,9 +1303,18 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
             rows = tuple(t[: req.num_input_tokens] for t in self._flashmla_swa_rows[width])
             write_slots = self._flashmla_write_slots[: req.num_input_tokens]
-            build_swa_rows(
-                req, indices, req.ori_topk_length, req.positions, req.flashmla_long_topk, rows, write_slots=write_slots
-            )
+            if swa_groups is not None and can_batch(req, self):
+                swa_groups.append((self, req, rows, write_slots))
+            else:
+                build_swa_rows(
+                    req,
+                    indices,
+                    req.ori_topk_length,
+                    req.positions,
+                    req.flashmla_long_topk,
+                    rows,
+                    write_slots=write_slots,
+                )
             prepared = (rows, write_slots)
             self.common_v41_metadata[key] = prepared
         req.flashmla_decode_rows, req.flashmla_write_slots = prepared
@@ -1900,7 +1912,9 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         if update_cache:
             self._build_swa_cache(common, req, **kwargs)
         if build_query and update_cache:
-            self._build_flashmla_decode_rows(req, full_graph=kwargs.get("full_graph_mode", False))
+            self._build_flashmla_decode_rows(
+                req, full_graph=kwargs.get("full_graph_mode", False), swa_groups=kwargs.get("flashmla_swa_groups")
+            )
         return req
 
     def _build_swa_cache(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
