@@ -114,21 +114,11 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     mkdir -p /opt/tilelang && \
     python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
         --index-url https://pypi.org/simple --report /opt/tilelang/manifest.json \
-        "${tilelang_packages[@]}" "tile-kernels==2.1.0" && \
+        "${tilelang_packages[@]}" && \
     python3 -m pip install "${tilelang_packages[@]}" \
         "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
         "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
     python3 -m pip cache purge
-
-# The DSV4.1 FlashMLA image can install ABI-pinned operator wheel URLs.
-ARG FLASHMLA_WHEEL
-ARG DEEPGEMM_WHEEL
-RUN for wheel in "$FLASHMLA_WHEEL" "$DEEPGEMM_WHEEL"; do \
-        if [[ -n "$wheel" ]]; then \
-            [[ "${wheel%%[?#]*}" == *.whl ]] || { echo "Expected a FlashMLA or DeepGEMM wheel URL" >&2; exit 1; }; \
-            python3 -m pip install --no-deps --only-binary=:all: "$wheel" || exit 1; \
-        fi; \
-    done
 
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc

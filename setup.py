@@ -502,7 +502,7 @@ setup(
     install_requires=get_requirements(),
     ext_modules=ext_modules,
     cmdclass=cmdclass,
-    extras_require={"flashmla": ["tilelang==0.1.15", "apache-tvm-ffi==0.1.12"]},
+    extras_require={},
     entry_points={
         "vllm.platform_plugins": ["ascend = vllm_ascend:register"],
         "vllm.general_plugins": [

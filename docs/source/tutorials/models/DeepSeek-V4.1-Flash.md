@@ -863,10 +863,9 @@ that includes that change to get the optimization with the same serving flags.
     Decode commands. This selects the FlashMLA attention implementation and its
     packed KV layout for the target model. Use block size 128 and
     `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
-    MXFP8 output projection. Install the Ascend FlashMLA and DeepGEMM wheels
-    for the image's Torch and CANN versions. Provide the matching projection
-    cache before startup. The A5 Dockerfiles accept exact wheel URLs through
-    `FLASHMLA_WHEEL` and `DEEPGEMM_WHEEL`.
+    MXFP8 output projection. Provision the external Ascend FlashMLA and
+    DeepGEMM wheels, their TileLang and TileKernels runtime dependencies,
+    and the matching projection cache for the target image before startup.
 
     ###### 950DT PCP Prefill (Experimental)
 

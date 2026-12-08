@@ -68,7 +68,7 @@ def load_deepgemm():
         module = importlib.import_module(name)
     except ModuleNotFoundError as exc:
         if exc.name == "tilelang":
-            raise RuntimeError("Install vllm-ascend[flashmla] to provide DeepGEMM's TileLang dependency.") from exc
+            raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
     logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module
