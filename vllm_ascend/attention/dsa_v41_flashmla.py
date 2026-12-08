@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
+import torch_npu
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -17,6 +18,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
+    dsv4_dsa_overlap_stream,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -33,9 +35,15 @@ from vllm_ascend.models.deepseek_v41.input_projections import (
     scan_projection_kernels,
 )
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
+from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, is_pd_decode_recompute_scheduler_enabled
+from vllm_ascend.utils import (
+    ASCEND_QUANTIZATION_METHOD,
+    is_pd_decode_recompute_scheduler_enabled,
+    npu_stream_switch,
+)
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 _WO_CUBE_CORES = 32
 _WO_GROUPS = 8
@@ -110,6 +118,25 @@ class _FlashMLAWoLinearMethod(AscendLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         prepare_wo_weight(layer, self.block_size)
+
+
+def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if scale.dtype == torch.int16:
+        scale = scale.contiguous().view(torch.uint8).unflatten(-1, (-1, 2))
+    wo_a = projector.wo_a
+    projected = torch_npu.npu_transpose_quant_batchmatmul(
+        values,
+        wo_a.weight,
+        dtype=torch.bfloat16,
+        bias=None,
+        group_sizes=(0, 0, MX_GROUP_SIZE),
+        x1_scale=scale.view(torch.float8_e8m0fnu),
+        x2_scale=wo_a.weight_scale.view(torch.float8_e8m0fnu),
+        perm_x1=(1, 0, 2),
+        perm_x2=(0, 1, 2),
+        perm_y=(1, 0, 2),
+    )
+    return projector.wo_b(projected.flatten(1))
 
 
 def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
@@ -335,10 +362,169 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 layer.quant_method = _FlashMLAWoLinearMethod(method.quant_method)
                 layer._flashmla_fused_wo = True
 
-    def _rotate_query(self, attn, query, cos, sin):
-        # The native kernel applies Q RoPE. The indexer's own Q RoPE stays in
-        # the shared indexer path.
-        pass
+    @classmethod
+    def _normalize_kv(cls, attn, projected_kv, cos, sin):
+        kv = attn.kv_norm(projected_kv).view(-1, 1, attn.head_dim)
+        cls._apply_rotary(attn, kv, cos, sin)
+        return kv.squeeze(1)
+
+    def _update_caches(self, attn, hidden_states, metadata):
+        if hidden_states.shape[0] == 0:
+            return
+        cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
+        kv = self._project_kv(attn, hidden_states, cos, sin)
+        self._write_swa_cache(attn, metadata.swa, kv)
+        if self.role.is_kv_source:
+            self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
+
+    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
+        """Prepare FlashMLA queries and write their packed KV caches."""
+        hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
+        cos, sin = (
+            local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
+            if hidden_states.shape[0]
+            else (None, None)
+        )
+        fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata)
+        prefill_qkv = (
+            self._project_prefill_qkv(attn, hidden_states, local_metadata)
+            if fused_qkv is None and hidden_states.shape[0]
+            else None
+        )
+        if fused_qkv is not None:
+            q, qr = fused_qkv
+        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa, projected=prefill_qkv)
+        else:
+            if hidden_states.shape[0]:
+                q_a = attn.wq_a(hidden_states) if prefill_qkv is None else prefill_qkv[0]
+                qr = attn.q_norm(q_a)
+                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                    projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+                    qr = projection.quantize(qr)
+                    q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                else:
+                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+                kv = (
+                    self._project_kv(attn, hidden_states, cos, sin)
+                    if prefill_qkv is None
+                    else self._normalize_kv(attn, prefill_qkv[1], cos, sin)
+                )
+            else:
+                q = qr = None
+                kv = hidden_states.new_empty((0, attn.head_dim))
+            self._write_swa_cache(attn, local_metadata.swa, kv)
+        prepared_indexer = None
+        if q is not None:
+            prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
+        self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
+        return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
+
+    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata, *, projected=None):
+        if projected is None:
+            return super()._multistream_qkv(attn, hidden_states, cos, sin, swa_metadata)
+        main_stream = torch.npu.current_stream()
+        aux_stream = dsv4_dsa_overlap_stream()
+        wq_b = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+        q_a, kv = projected
+        qr = attn.q_norm(q_a)
+        q_b_quant, q_b_scale = wq_b.quantize(qr)
+
+        # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
+        # A5 prefill/mixed cache publication follows the stream join below.
+        write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        part3_start = main_stream.record_event()
+        with npu_stream_switch(aux_stream):
+            aux_stream.wait_event(part3_start)
+            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+            self._apply_rotary(attn, kv, cos, sin)
+            if not write_cache_on_main:
+                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+        q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+        main_stream.wait_stream(aux_stream)
+        if write_cache_on_main:
+            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+        if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+            qr = (q_b_quant, q_b_scale)
+        return q, qr
+
+    def _compress_and_write_caches(
+        self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
+    ):
+        if not hidden_states.shape[0]:
+            return
+        compressor = attn.compressor
+        compressor_metadata = local_metadata.compressor
+        ratio = self.role.compress_ratio
+        fused_writer = self._use_fused_long_writer(local_metadata)
+        fused_positions = None
+        if ratio == 1:
+            self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+            latent = compressor.wkv(hidden_states) if fused_writer else compressor(hidden_states)
+            if fused_writer:
+                fused_positions = local_metadata.positions
+            # C1 source positions are the current token positions. Reuse the
+            # query RoPE selected by the SWA metadata builder instead of
+            # indexing the global table a second time.
+            source_cos = cos
+            source_sin = sin
+        else:
+            state_metadata = compressor_metadata.state
+            if state_metadata.c2_metadata_group_id is not None:
+                wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
+            if self._can_project_c2(compressor, hidden_states):
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                kv, score = compressor.project_c2(hidden_states)
+            else:
+                hidden_states_fp32 = hidden_states.float()
+                # Finish the cast before staging the independent indexer projection.
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
+            pool_kwargs = {"normalize": False} if fused_writer else {}
+            latent = compressor.pool_projected(
+                kv, score, state_metadata, prev_rows=None, prev_row_indices=None, **pool_kwargs
+            )
+            if fused_writer:
+                fused_positions = state_metadata.c2_source_positions
+                assert fused_positions is not None
+            source_cos = state_metadata.c2_source_cos
+            source_sin = state_metadata.c2_source_sin
+            if source_cos is None or source_sin is None:
+                fallback_cos, fallback_sin = get_cos_and_sin_dsa(state_metadata.c2_source_positions)
+                source_cos = fallback_cos[attn.rotary_emb.layername]
+                source_sin = fallback_sin[attn.rotary_emb.layername]
+
+        if fused_positions is None:
+            self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+        else:
+            self._write_compressed_caches(
+                attn, latent, source_cos, source_sin, global_metadata, fused_positions=fused_positions
+            )
+
+    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None):
+        compressor_metadata = metadata.compressor
+        indexer_metadata = metadata.indexer
+        num_tokens = latent.shape[0]
+        # PCP restoration may remove padding retained by the source RoPE tables.
+        source_cos = source_cos[:num_tokens]
+        source_sin = source_sin[:num_tokens]
+        index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
+        if fused_positions is not None:
+            latent = self._store_normalized_long_kv(
+                attn, compressor_metadata.cache, latent, fused_positions[:num_tokens]
+            )
+        attn.indexer.update_keys(
+            latent,
+            index_slots,
+            source_cos,
+            source_sin,
+        )
+        if fused_positions is not None:
+            return
+        latent = latent.view(-1, 1, attn.head_dim)
+        AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
+        self._store_long_kv(attn, compressor_metadata.cache, latent.squeeze(1))
 
     @staticmethod
     def _write_swa_cache(attn, metadata, value):
@@ -513,7 +699,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 kv=gathered.unsqueeze(1),
                 indices=indices.unsqueeze(1),
             )
-            output[start:stop] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+            output[start:stop] = project_wo_from_fp8(projector, values, scale)
             if source is not None:
                 shared.flashmla_prefill_last_group = (source, group_index, group_geometry)
 
@@ -557,7 +743,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 if use_fused_wo:
                     project_wo(projector, values, scale, projected)
                 else:
-                    projected.copy_(projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1)))
+                    projected.copy_(project_wo_from_fp8(projector, values, scale))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
             output[num_tokens:].zero_()

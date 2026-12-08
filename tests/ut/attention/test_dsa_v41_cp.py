@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
+from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder, FlashMLASWAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
@@ -1679,7 +1680,7 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
     config = fixture.vllm_config
     config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41)
     config.model_config.hf_text_config.compress_ratios = [0, 2, 1]
-    cls = dsa_v41.AscendDSAV41MetadataBuilder if draft else dsa_v41.AscendDSAV41SWAMetadataBuilder
+    cls = FlashMLADraftMetadataBuilder if draft else FlashMLASWAMetadataBuilder
     builder = cls(fixture.kv_cache_spec, fixture.layer_names, config, torch.device("cpu"))
     builder._uses_a5_packed_cache = True
     builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
@@ -1702,7 +1703,10 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
     assert result.smla_metadata is None
     assert not builder.take_device_metadata_tasks()
     assert result.flat_slot_mapping is not None
-    build_rows.assert_called_once_with(result, full_graph=True)
+    if draft:
+        build_rows.assert_called_once_with(result, full_graph=True)
+    else:
+        build_rows.assert_called_once_with(result, full_graph=True, swa_groups=None)
 
 
 @pytest.mark.parametrize("in_graph", [False, True])

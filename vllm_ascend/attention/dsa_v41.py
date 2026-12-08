@@ -27,7 +27,6 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -50,7 +49,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES, STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -205,10 +204,6 @@ class AscendDSAV41Metadata(AttentionMetadata):
     storage_block_size: int
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
-    flashmla_decode_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    flashmla_write_slots: torch.Tensor | None = None
-    flashmla_row_owner: torch.Tensor | None = None
-    flashmla_long_topk: int = 0
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
@@ -432,11 +427,7 @@ class AscendDSAV41Impl:
 
     @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
-        return cls._normalize_kv(attn, attn.wkv(hidden_states), cos, sin)
-
-    @classmethod
-    def _normalize_kv(cls, attn, projected_kv, cos, sin):
-        kv = attn.kv_norm(projected_kv).view(-1, 1, attn.head_dim)
+        kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
         cls._apply_rotary(attn, kv, cos, sin)
         return kv.squeeze(1)
 
@@ -445,30 +436,12 @@ class AscendDSAV41Impl:
             return
         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
         kv = self._project_kv(attn, hidden_states, cos, sin)
-        self._write_swa_cache(attn, metadata.swa, kv)
+        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
-
-    def _rotate_query(self, attn, query, cos, sin):
-        self._apply_rotary(attn, query, cos, sin)
-
-    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
-        return None
-
-    def _project_prefill_qkv(self, attn, hidden_states, local_metadata):
-        return None
-
-    def _use_fused_long_writer(self, local_metadata):
-        return False
-
-    def _store_normalized_long_kv(self, attn, metadata, latent, positions):
-        raise NotImplementedError
-
-    def _can_project_c2(self, compressor, hidden_states):
-        return False
 
     def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
         """Prepare rank-local queries and replicated caches.
@@ -482,31 +455,18 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
-        fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata)
-        prefill_qkv = (
-            self._project_prefill_qkv(attn, hidden_states, local_metadata)
-            if fused_qkv is None and hidden_states.shape[0]
-            else None
-        )
-        if fused_qkv is not None:
-            q, qr = fused_qkv
-        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa, projected=prefill_qkv)
+        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
         else:
             if hidden_states.shape[0]:
-                q_a = attn.wq_a(hidden_states) if prefill_qkv is None else prefill_qkv[0]
-                qr = attn.q_norm(q_a)
+                qr = attn.q_norm(attn.wq_a(hidden_states))
                 if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
                     projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
                     qr = projection.quantize(qr)
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = (
-                    self._project_kv(attn, hidden_states, cos, sin)
-                    if prefill_qkv is None
-                    else self._normalize_kv(attn, prefill_qkv[1], cos, sin)
-                )
+                kv = self._project_kv(attn, hidden_states, cos, sin)
             else:
                 q = qr = None
                 kv = hidden_states.new_empty((0, attn.head_dim))
@@ -514,7 +474,7 @@ class AscendDSAV41Impl:
             self._write_swa_cache(attn, local_metadata.swa, kv)
         prepared_indexer = None
         if q is not None:
-            self._rotate_query(attn, q, cos, sin)
+            self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
@@ -594,7 +554,7 @@ class AscendDSAV41Impl:
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata, *, projected=None):
+    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
 
         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
@@ -606,35 +566,31 @@ class AscendDSAV41Impl:
         aux_stream = dsv4_dsa_overlap_stream()
         v1_impl = attn.dsa_attn.dsa_attn.impl
         wq_a, wkv, wq_b = v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b
-        kv_matmul_done = None
-        if projected is None:
-            # ModelSlim wraps different quantization schemes in the same adapter.
-            q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
-            kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
-            share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
-            # Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-            q_quant, q_scale = wq_a.quantize(hidden_states)
-            kv_quant_done = None
-            if share_quant:
-                kv_quant, kv_scale = q_quant, q_scale
-            else:
-                q_quant_done = main_stream.record_event()
-                with npu_stream_switch(aux_stream):
-                    aux_stream.wait_event(q_quant_done)
-                    kv_quant, kv_scale = wkv.quantize(hidden_states)
-                    kv_quant_done = aux_stream.record_event()
-            q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
-
-            # Q normalization/quantization (Vector) overlaps KV matmul (Cube).
-            part2_start = main_stream.record_event()
-            if kv_quant_done is not None:
-                main_stream.wait_event(kv_quant_done)
-            with npu_stream_switch(aux_stream):
-                aux_stream.wait_event(part2_start)
-                kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
-                kv_matmul_done = aux_stream.record_event()
+        # ModelSlim wraps different quantization schemes in the same adapter.
+        q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
+        kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
+        share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
+        # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
+        q_quant, q_scale = wq_a.quantize(hidden_states)
+        kv_quant_done = None
+        if share_quant:
+            kv_quant, kv_scale = q_quant, q_scale
         else:
-            q_a, kv = projected
+            q_quant_done = main_stream.record_event()
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(q_quant_done)
+                kv_quant, kv_scale = wkv.quantize(hidden_states)
+                kv_quant_done = aux_stream.record_event()
+        q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+
+        # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
+        part2_start = main_stream.record_event()
+        if kv_quant_done is not None:
+            main_stream.wait_event(kv_quant_done)
+        with npu_stream_switch(aux_stream):
+            aux_stream.wait_event(part2_start)
+            kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+            kv_matmul_done = aux_stream.record_event()
         qr = attn.q_norm(q_a)
         q_b_quant, q_b_scale = wq_b.quantize(qr)
 
@@ -642,8 +598,7 @@ class AscendDSAV41Impl:
         # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
         part3_start = main_stream.record_event()
-        if kv_matmul_done is not None:
-            main_stream.wait_event(kv_matmul_done)
+        main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
             kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
@@ -666,13 +621,9 @@ class AscendDSAV41Impl:
         compressor = attn.compressor
         compressor_metadata = local_metadata.compressor
         ratio = self.role.compress_ratio
-        fused_writer = self._use_fused_long_writer(local_metadata)
-        fused_positions = None
         if ratio == 1:
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            latent = compressor.wkv(hidden_states) if fused_writer else compressor(hidden_states)
-            if fused_writer:
-                fused_positions = local_metadata.positions
+            latent = compressor(hidden_states)
             # C1 source positions are the current token positions. Reuse the
             # query RoPE selected by the SWA metadata builder instead of
             # indexing the global table a second time.
@@ -682,22 +633,13 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            if self._can_project_c2(compressor, hidden_states):
-                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                kv, score = compressor.project_c2(hidden_states)
-            else:
-                hidden_states_fp32 = hidden_states.float()
-                # Finish the cast before staging the independent indexer projection.
-                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-                kv = compressor.wkv(hidden_states_fp32)
-                score = compressor.wgate(hidden_states_fp32)
-            pool_kwargs = {"normalize": False} if fused_writer else {}
-            latent = compressor.pool_projected(
-                kv, score, state_metadata, prev_rows=None, prev_row_indices=None, **pool_kwargs
-            )
-            if fused_writer:
-                fused_positions = state_metadata.c2_source_positions
-                assert fused_positions is not None
+            hidden_states_fp32 = hidden_states.float()
+            # Finish the input cast before query quantization starts on the
+            # auxiliary stream, so the WKV matmul can overlap that quantization.
+            self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+            kv = compressor.wkv(hidden_states_fp32)
+            score = compressor.wgate(hidden_states_fp32)
+            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -705,14 +647,9 @@ class AscendDSAV41Impl:
                 source_cos = fallback_cos[attn.rotary_emb.layername]
                 source_sin = fallback_sin[attn.rotary_emb.layername]
 
-        if fused_positions is None:
-            self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
-        else:
-            self._write_compressed_caches(
-                attn, latent, source_cos, source_sin, global_metadata, fused_positions=fused_positions
-            )
+        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None):
+    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
@@ -720,38 +657,28 @@ class AscendDSAV41Impl:
         source_cos = source_cos[:num_tokens]
         source_sin = source_sin[:num_tokens]
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
-        if fused_positions is not None:
-            latent = self._store_normalized_long_kv(
-                attn, compressor_metadata.cache, latent, fused_positions[:num_tokens]
-            )
+        long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
         attn.indexer.update_keys(
             latent,
             index_slots,
             source_cos,
             source_sin,
         )
-        if fused_positions is not None:
-            return
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
-        self._store_long_kv(attn, compressor_metadata.cache, latent.squeeze(1))
-
-    @staticmethod
-    def _store_long_kv(attn, metadata, latent):
-        num_tokens = latent.shape[0]
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             backend.write_attention_cache(
                 attn.long_kv_cache.kv_cache,
-                metadata.flat_slot_mapping[:num_tokens],
-                latent,
+                compressor_metadata.cache.flat_slot_mapping[:num_tokens],
+                latent.squeeze(1),
                 kind="cmp",
             )
         else:
             scatter_cache_sk(
                 attn.long_kv_cache.kv_cache,
-                metadata.slot_mapping[:num_tokens],
-                latent,
+                long_slots,
+                latent.squeeze(1),
             )
 
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
@@ -1251,73 +1178,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             )
             AscendDSAV41IndexerMetadataBuilder._build_qli_metadata(self, common, req, **kwargs)
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
-        # DSpark uses the generic cache backend. Its noncausal FlashMLA replay
-        # needs the same persistent slot and position buffers as the target.
-        if req.cache_kind == "swa" and not req.causal:
-            self._build_flashmla_decode_rows(req, full_graph=kwargs.get("full_graph_mode", False))
         return req
-
-    def _build_flashmla_decode_rows(
-        self, req: AscendDSAV41Metadata, *, full_graph: bool, swa_groups: list | None = None
-    ) -> None:
-        if (
-            getattr(self.kv_cache_spec, "cache_dtype_str", None) != "dsv41_flashmla_swa_fp8_e8m0"
-            or not self._supports_device_ops
-            or (req.causal and req.num_prefills and not full_graph)
-            or req.ori_sparse_indices is None
-            or req.flat_slot_mapping is None
-            or req.positions is None
-            or not req.num_input_tokens
-            or not req.num_reqs
-        ):
-            return
-
-        from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch
-        from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import allocate_swa_rows, build_swa_rows
-
-        req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
-        indices = req.ori_sparse_indices
-        width = indices.flatten(1).shape[1]
-        tensors = (
-            req.block_table,
-            req.query_start_loc,
-            req.flat_slot_mapping,
-            req.positions,
-            indices,
-            req.ori_topk_length,
-        )
-        key = (
-            "flashmla_decode_rows",
-            req.flashmla_long_topk,
-            req.storage_block_size,
-            req.num_input_tokens,
-            tuple(None if t is None else (t.data_ptr(), t.shape, t.stride()) for t in tensors),
-        )
-        prepared = self.common_v41_metadata.get(key)
-        if prepared is None:
-            # Replay reads the same addresses while the builder refreshes the rows each step.
-            if not hasattr(self, "_flashmla_swa_rows"):
-                self._flashmla_swa_rows = {}
-                self._flashmla_write_slots = req.positions.new_empty(self._max_tokens, dtype=torch.int32)
-            if width not in self._flashmla_swa_rows:
-                self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
-            rows = tuple(t[: req.num_input_tokens] for t in self._flashmla_swa_rows[width])
-            write_slots = self._flashmla_write_slots[: req.num_input_tokens]
-            if swa_groups is not None and can_batch(req, self):
-                swa_groups.append((self, req, rows, write_slots))
-            else:
-                build_swa_rows(
-                    req,
-                    indices,
-                    req.ori_topk_length,
-                    req.positions,
-                    req.flashmla_long_topk,
-                    rows,
-                    write_slots=write_slots,
-                )
-            prepared = (rows, write_slots)
-            self.common_v41_metadata[key] = prepared
-        req.flashmla_decode_rows, req.flashmla_write_slots = prepared
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
@@ -1673,33 +1534,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
     ) -> AscendDSAV41Metadata:
         req = self._new_req_metadata(common, num_actual_reqs)
         self._prepare_cache_lengths(common, req, **kwargs)
-        if (
-            req.cache_kind == "long_kv"
-            and self._supports_device_ops
-            and self._uses_a5_packed_cache
-            and self.kv_cache_spec.head_size == FLASHMLA_LONG_BYTES
-            and (kwargs.get("full_graph_mode", False) or not req.num_prefills)
-        ):
-            self._build_flashmla_row_owner(req)
         if self._build_query_metadata and build_query:
             self._build_attention_query(common, req, **kwargs)
         if update_cache:
             self._build_compressed_cache(common, req, **kwargs)
         return req
-
-    def _build_flashmla_row_owner(self, req: AscendDSAV41Metadata) -> None:
-        from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import build_row_owner
-
-        starts = req.query_start_loc
-        key = ("flashmla_row_owner", starts.data_ptr(), starts.shape, starts.stride(), req.num_input_tokens)
-        owners = self.common_v41_batch_metadata.get(key)
-        if owners is None:
-            if not hasattr(self, "_flashmla_row_owner"):
-                self._flashmla_row_owner = starts.new_empty(self._max_tokens, dtype=torch.int32)
-            owners = self._flashmla_row_owner[: req.num_input_tokens]
-            build_row_owner(starts, owners)
-            self.common_v41_batch_metadata[key] = owners
-        req.flashmla_row_owner = owners
 
     def _build_attention_query(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         max_ori_seq_len = self._prepare_query_inputs(common, req, **kwargs)
@@ -1715,12 +1554,6 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         max_ori_seq_len: int,
         **kwargs,
     ) -> None:
-        # Native FlashMLA reads the sparse row indices and lengths directly
-        # for both target attention and the noncausal DSpark SWA.
-        attention_config = getattr(self.vllm_config, "attention_config", None)
-        if getattr(attention_config, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
-            return
-
         text_config = self.vllm_config.model_config.hf_text_config
         n_local_heads = int(
             kwargs.get(
@@ -1911,10 +1744,6 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             self._build_attention_query(common, req, **kwargs)
         if update_cache:
             self._build_swa_cache(common, req, **kwargs)
-        if build_query and update_cache:
-            self._build_flashmla_decode_rows(
-                req, full_graph=kwargs.get("full_graph_mode", False), swa_groups=kwargs.get("flashmla_swa_groups")
-            )
         return req
 
     def _build_swa_cache(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:

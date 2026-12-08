@@ -133,6 +133,14 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
     assert type(layer.v41_impl) is impl_cls
     assert layer.swa_cache.spec.head_size == swa_bytes
     assert layer.long_kv_cache.spec.head_size == long_bytes
+    if backend is None:
+        assert layer.swa_cache.get_attn_backend() is dsa_v41.DeepseekV41SWABackend
+        assert layer.long_kv_cache.get_attn_backend() is dsa_v41.DeepseekV41AttentionBackend
+    else:
+        from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongBackend, FlashMLASWABackend
+
+        assert layer.swa_cache.get_attn_backend() is FlashMLASWABackend
+        assert layer.long_kv_cache.get_attn_backend() is FlashMLALongBackend
 
 
 @pytest.mark.parametrize(
@@ -180,6 +188,28 @@ def test_flashmla_configures_single_wo_layout_only_on_recompute_decode(monkeypat
         assert layer.quant_method.quant_method is original.quant_method
 
 
+def test_flashmla_wo_projection_consumes_packed_activation_scale(monkeypatch):
+    values = torch.zeros((1, 1, 64), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    packed_scale = torch.tensor([[[0x4140]]], dtype=torch.int16)
+    weight = torch.empty((1, 64, 8))
+    weight_scale = torch.tensor([0x42, 0x43], dtype=torch.uint8)
+    wo_a_output = torch.ones((1, 1, 8))
+    wo_a_matmul = Mock(return_value=wo_a_output)
+    wo_b = Mock(return_value=torch.ones((1, 4)))
+    projector = SimpleNamespace(wo_a=SimpleNamespace(weight=weight, weight_scale=weight_scale), wo_b=wo_b)
+    monkeypatch.setattr(dsa_v41_flashmla.torch_npu, "npu_transpose_quant_batchmatmul", wo_a_matmul)
+
+    assert dsa_v41_flashmla.project_wo_from_fp8(projector, values, packed_scale) is wo_b.return_value
+    args, kwargs = wo_a_matmul.call_args
+    assert args[0] is values and args[1] is weight
+    assert kwargs["group_sizes"] == (0, 0, 32)
+    torch.testing.assert_close(
+        kwargs["x1_scale"].view(torch.uint8), torch.tensor([[[[0x40, 0x41]]]], dtype=torch.uint8)
+    )
+    torch.testing.assert_close(kwargs["x2_scale"].view(torch.uint8), weight_scale)
+    torch.testing.assert_close(wo_b.call_args.args[0], wo_a_output.flatten(1))
+
+
 @pytest.mark.parametrize(("fused", "num_prefills"), [(True, 0), (True, 1), (False, 0), (False, 1)])
 def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_prefills):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
@@ -190,6 +220,8 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     project = Mock()
     monkeypatch.setattr(dsa_v41_flashmla, "project_wo", project)
     rows = torch.ones((1, 1, 8))
+    project_fp8 = Mock(return_value=rows.flatten(1))
+    monkeypatch.setattr(dsa_v41_flashmla, "project_wo_from_fp8", project_fp8)
     swa = SimpleNamespace(
         num_actual_tokens=1, num_actual_reqs=1, num_prefills=num_prefills, num_decodes=1 - num_prefills
     )
@@ -200,11 +232,7 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     impl._select_sparse_indices = Mock(return_value=None)
     impl._decode = Mock(return_value=(rows, None))
     impl._prefill = Mock()
-    projector = SimpleNamespace(
-        wo_a=SimpleNamespace(_flashmla_fused_wo=fused),
-        _wo_a_bmm=Mock(return_value=rows),
-        wo_b=Mock(return_value=rows.flatten(1)),
-    )
+    projector = SimpleNamespace(wo_a=SimpleNamespace(_flashmla_fused_wo=fused))
     attn = SimpleNamespace(
         v41_layer_name="layer",
         dsa_attn=SimpleNamespace(
@@ -219,7 +247,7 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     else:
         impl.forward(attn, None, rows.flatten(1))
     assert project.call_count == int(fused and not num_prefills)
-    assert projector.wo_b.call_count == int(not fused and not num_prefills)
+    assert project_fp8.call_count == int(not fused and not num_prefills)
     assert impl._prefill.call_count == int(not fused and num_prefills)
 
 
@@ -424,7 +452,8 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
         sys.modules, "vllm_ascend.models.deepseek_v41.flashmla_kv.cache", SimpleNamespace(gather=gather)
     )
     impl._call_fused = fused
-    projector = SimpleNamespace(_wo_a_bmm=lambda values, _: values, wo_b=lambda values: values)
+    monkeypatch.setattr(dsa_v41_flashmla, "project_wo_from_fp8", lambda _, values, scale: values.flatten(1))
+    projector = SimpleNamespace()
     output = q.new_empty((3, 1))
     selected = torch.tensor([[0, -1], [2, -1], [3, -1]])
 

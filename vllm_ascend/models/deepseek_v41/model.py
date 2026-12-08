@@ -811,6 +811,13 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
         self.block_size = block_size
         self.cache_config = cache_config
 
+    def get_attn_backend(self):
+        if self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
+            from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLASWABackend
+
+            return FlashMLASWABackend
+        return super().get_attn_backend()
+
 
 class DeepseekV41SWAAttention(nn.Module):
     """Projection and Ascend SWA execution shared by target and draft."""
@@ -929,13 +936,16 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         use_flashmla = vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
         if use_flashmla:
             from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl, validate_flashmla_config
+            from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongCacheLayer
 
+            long_cache_cls = FlashMLALongCacheLayer
             prefill_workspace = validate_flashmla_config(vllm_config, config)
             impl_class = AscendDSAV41FlashMLAImpl
         else:
             from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 
             impl_class = get_v41_cp_classes()[1]
+            long_cache_cls = DeepseekV41CacheLayer
         super().__init__(
             vllm_config=vllm_config,
             config=config,
@@ -957,7 +967,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         width = config.head_dim
         self.softmax_scale = width**-0.5
         if role.is_kv_source:
-            self.long_kv_cache = DeepseekV41CacheLayer(
+            self.long_kv_cache = long_cache_cls(
                 vllm_config,
                 f"{prefix}.long_kv_cache",
                 make_mla_cache_spec(

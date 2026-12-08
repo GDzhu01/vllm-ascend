@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch, flush_swa_groups
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
@@ -142,7 +142,7 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
         cache_dtype_str="dsv41_flashmla_swa_fp8_e8m0",
         model_version="deepseek_v41",
     )
-    builder = AscendDSAV41MetadataBuilder(spec, [], config, device, build_query_metadata=False)
+    builder = FlashMLADraftMetadataBuilder(spec, [], config, device, build_query_metadata=False)
 
     def build(live_requests, page, position):
         live_tokens = live_requests * query_width

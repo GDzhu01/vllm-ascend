@@ -104,6 +104,10 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
         )
 
     def get_attn_backend(self):
+        if self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
+            from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftBackend
+
+            return FlashMLADraftBackend
         return DeepseekV41CacheBackend
 
 
