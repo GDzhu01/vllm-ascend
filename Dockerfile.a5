@@ -29,10 +29,6 @@ RUN apt-get update -y && \
     rm -rf /var/cache/apt/* && \
     rm -rf /var/lib/apt/lists/*
 
-COPY tools/deepgemm/install_build_deps.sh /tmp/install-deepgemm-build-deps.sh
-RUN bash /tmp/install-deepgemm-build-deps.sh && \
-    rm -f /tmp/install-deepgemm-build-deps.sh && rm -rf /var/lib/apt/lists/*
-
 # Install modelscope (for fast download) and ray (for multinode)
 RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' && \
     python3 -m pip cache purge
@@ -127,6 +123,16 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
         "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
         "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
     python3 -m pip cache purge
+
+# The DSV4.1 FlashMLA image can install ABI-pinned operator wheel URLs.
+ARG FLASHMLA_WHEEL
+ARG DEEPGEMM_WHEEL
+RUN for wheel in "$FLASHMLA_WHEEL" "$DEEPGEMM_WHEEL"; do \
+        if [[ -n "$wheel" ]]; then \
+            [[ "${wheel%%[?#]*}" == *.whl ]] || { echo "Expected a FlashMLA or DeepGEMM wheel URL" >&2; exit 1; }; \
+            python3 -m pip install --no-deps --only-binary=:all: "$wheel" || exit 1; \
+        fi; \
+    done
 
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc

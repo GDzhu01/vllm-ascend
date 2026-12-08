@@ -1,17 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""FlashMLA sparse-attention operators for Ascend, bundled with vLLM Ascend.
-
-The CMake build compiles the pinned FlashMLA sources (https://github.com/deepseek-ai/FlashMLA)
-into ``vllm_ascend/_flashmla_C.so``, which registers ``torch.ops.flash_mla::*`` through the
-stable dispatcher API. Importing this package loads that library and, like vLLM's own FlashMLA
-import, binds the Ascend operators with the upstream ``flash_mla`` interface names. Dense
-(CUDA-only) kernels and the upstream ``flash_mla`` Python package are not part of it.
-
-Importing never raises. When the extension is unavailable every operator name is bound to a stub
-that raises ``RuntimeError`` with the reason, so callers check :data:`AVAILABLE` (or
-:func:`is_flashmla_available`) before calling the operators.
-"""
+"""Ascend FlashMLA dispatcher and Python calling interface."""
 
 from . import fused_norm_rope_attn_rope_cast
 from ._load import (

@@ -242,7 +242,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         from vllm_ascend.third_party import flashmla
 
         if not flashmla.is_flashmla_available():
-            raise RuntimeError(flashmla.UNAVAILABLE_REASON or "The bundled Ascend FlashMLA runtime is unavailable")
+            raise RuntimeError(flashmla.UNAVAILABLE_REASON or "The external Ascend FlashMLA runtime is unavailable")
         # Check the writer dependencies during model setup, before KV is allocated.
         from vllm_ascend.models.deepseek_v41.flashmla_kv import cache
 

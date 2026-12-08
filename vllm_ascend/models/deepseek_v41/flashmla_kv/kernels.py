@@ -6,16 +6,15 @@ import builtins
 import hashlib
 import importlib.util
 import sys
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import torch
 
-_ROOT = Path(__file__).resolve().parents[3] / "include" / "flashmla_kv"
-if not _ROOT.is_dir():
-    raise ImportError(
-        f"FlashMLA TileLang cache sources are missing at {_ROOT}. Rebuild or reinstall the Ascend 950 wheel."
-    )
+from vllm_ascend.third_party.flashmla._load import external_flashmla_root
+
+_assets = external_flashmla_root()
+if _assets is None or not (_ROOT := _assets / "flashmla_kv").is_dir():
+    raise ImportError("Install the external Ascend FlashMLA wheel with the pinned TileLang KV sources.")
 _PACKAGE = __name__ + "._kernels"
 _UPSTREAM = "deepinfer.model_executor.layers.tilelang_ops"
 _PINNED = {

@@ -863,8 +863,9 @@ that includes that change to get the optimization with the same serving flags.
     Decode commands. This selects the FlashMLA attention implementation and its
     packed KV layout for the target model. Use block size 128 and
     `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
-    MXFP8 output projection. The A5 wheel includes the FlashMLA library and the
-    TileLang KV reader and writer sources.
+    MXFP8 output projection. Install the Ascend FlashMLA and DeepGEMM wheels
+    for the image's Torch and CANN versions. Provide the matching projection
+    cache before startup. See the [FlashMLA wheel guide](https://github.com/vllm-project/vllm-ascend/tree/main/tools/flashmla).
 
     ###### 950DT PCP Prefill (Experimental)
 

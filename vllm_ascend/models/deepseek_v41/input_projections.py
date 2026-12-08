@@ -42,9 +42,9 @@ def scan_wo(dg):
 
 
 def load_deepgemm():
-    from vllm_ascend.third_party.deepgemm import load_deepgemm as load_bundled
+    from vllm_ascend.third_party.deepgemm import load_deepgemm as load_external
 
-    return load_bundled()
+    return load_external()
 
 
 def scan_projection_kernels(dg, device, *, cache_only, c2_rows=C2_MAX_ROWS, qkv_rows=PREFILL_QKV_MAX_ROWS, wo=False):
@@ -88,10 +88,10 @@ def projection_cache_coverage(device):
     """Check each projection once per worker before memory profiling and capture."""
     from vllm.logger import logger
 
-    from vllm_ascend.third_party.deepgemm import has_bundled_deepgemm
+    from vllm_ascend.third_party.deepgemm import has_external_deepgemm
 
-    if not has_bundled_deepgemm():
-        logger.warning("FlashMLA DeepGEMM projections are using standard projections: bundled DeepGEMM is missing.")
+    if not has_external_deepgemm():
+        logger.warning("FlashMLA DeepGEMM projections are using standard projections: external DeepGEMM is missing.")
         return ProjectionCacheCoverage(0, False, False)
     dg = load_deepgemm()
 

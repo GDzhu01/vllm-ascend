@@ -28,7 +28,7 @@ def test_flashmla_projection_coverage_keeps_decode_on_prefill_cache_miss(monkeyp
         if c2_rows == 16384 or qkv_rows == 16384:
             raise CacheMiss("large rows absent")
 
-    monkeypatch.setattr(deepgemm, "has_bundled_deepgemm", lambda: True)
+    monkeypatch.setattr(deepgemm, "has_external_deepgemm", lambda: True)
     monkeypatch.setattr(
         input_projections, "load_deepgemm", lambda: SimpleNamespace(_C=SimpleNamespace(ProjectionCacheMiss=CacheMiss))
     )

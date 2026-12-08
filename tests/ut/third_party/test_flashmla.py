@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""CPU coverage for the Python shim and the build script of the bundled FlashMLA operators."""
+"""CPU coverage for the external FlashMLA operator adapter."""
 
 import importlib.util
 import sys
@@ -53,14 +53,6 @@ OUTPUT_COUNTS = {
     "permute_wv_proj": 2,
 }
 CALLS = {}
-
-
-def load_file(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def fake_kernel(name):
@@ -130,7 +122,6 @@ def sparse_decode_inputs(heads=64):
 
 def test_package_exports_the_ascend_operators(package):
     assert tuple(SCHEMAS) == package.OPERATOR_NAMES
-    assert package.LIBRARY_PATH == ROOT / "vllm_ascend" / "_flashmla_C.so"
     assert package.AVAILABLE is False and package.is_flashmla_available() is False
     assert package.fused_norm_rope_attn_rope_cast.prefill.__module__ == (
         f"{PACKAGE_NAME}.fused_norm_rope_attn_rope_cast"
@@ -337,64 +328,3 @@ def test_fused_and_permute_wrappers_forward_arguments(fake_ops):
     assert CALLS["permute_q_b_proj"] == (weight, scale_factors, 128, 192)
     assert len(fused.permute_wv_proj((weight, scale_factors), 16, 128)) == 2
     assert CALLS["permute_wv_proj"] == (weight, scale_factors, 16, 128)
-
-
-def test_builder_compiles_only_the_ascend_sources(tmp_path, monkeypatch):
-    builder = load_file("test_flashmla_builder", ROOT / "cmake/external_projects/flashmla_build.py")
-    cann = tmp_path / "cann"
-    cann_lib = cann / "aarch64-linux" / "lib64"
-    runtime = cann_lib / "libascendc_runtime.a"
-    cann_lib.mkdir(parents=True)
-    runtime.touch()
-    torch_npu_home = tmp_path / "torch_npu"
-    torch_npu_lib = torch_npu_home / "lib"
-    torch_npu_lib.mkdir(parents=True)
-    monkeypatch.setenv("ASCEND_HOME_PATH", str(cann))
-    monkeypatch.setattr(builder.shutil, "which", lambda name: "bisheng")
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(__file__=str(torch_npu_home / "__init__.py")))
-
-    source = tmp_path / "FlashMLA"
-    kernel = "csrc/ascend_kernels/prefill/sparse/instantiations/v41_h128_decode_sink.asc"
-    for relative in (
-        *builder.HOST_SOURCES,
-        kernel,
-        "csrc/api/dense_fwd.cpp",
-        "csrc/api/dense_bwd.cpp",
-        "csrc/cuda_kernels/sm100/prefill/dense/fmha_cutlass_fwd_sm100.cu",
-    ):
-        (source / relative).parent.mkdir(parents=True, exist_ok=True)
-        (source / relative).touch()
-
-    commands = []
-
-    def record(command, cwd):
-        commands.append(command)
-        Path(command[command.index("-o") + 1]).touch()
-
-    monkeypatch.setattr(builder, "run_command", record)
-    build_dir = tmp_path / "build"
-    builder.build(source, build_dir, "g++")
-
-    compiles = [command for command in commands if "-c" in command]
-    assert {Path(command[command.index("-c") + 1]) for command in compiles} == {
-        *(source / path for path in builder.HOST_SOURCES),
-        source / kernel,
-    }
-    for command in compiles:
-        is_device = Path(command[command.index("-c") + 1]).suffix == ".asc"
-        assert command[0] == ("bisheng" if is_device else "g++")
-        assert "-fPIC" in command and "-std=c++20" in command
-        assert "-DFLASH_MLA_IS_BUILD_ON_ASCEND" in command
-        assert ("--npu-arch=dav-3510" in command) == is_device
-        assert "-DTORCH_TARGET_VERSION=0x020a000000000000" in command
-        includes = [command[i + 1] for i, flag in enumerate(command) if flag == "-isystem"]
-        assert str(source / "csrc") in includes and str(torch_npu_home / "include") in includes
-        assert str(cann / "aarch64-linux" / "asc" / "include") in includes
-    objects = [str(command[command.index("-o") + 1]) for command in compiles]
-    assert all(Path(obj).is_relative_to(build_dir / "obj") for obj in objects)
-
-    link = commands[-1]
-    assert link[0] == "bisheng" and link[1] == "-shared" and link[-1] == str(build_dir / "_flashmla_C.so")
-    assert set(link[2 : 2 + len(objects)]) == set(objects)
-    assert str(runtime) in link and "-ltorch_npu" in link and "-lascendcl" in link
-    assert f"-L{torch_npu_lib}" in link and f"-L{cann_lib}" in link

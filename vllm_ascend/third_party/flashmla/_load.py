@@ -1,18 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Load the FlashMLA extension bundled with vLLM Ascend and expose its availability.
+"""Load the Ascend FlashMLA dispatcher from an external operator wheel."""
 
-Importing this module loads ``vllm_ascend/_flashmla_C.so`` through ``torch.ops.load_library``,
-which registers ``torch.ops.flash_mla::*`` with the stable dispatcher API. Nothing is imported
-from the upstream ``flash_mla`` package. Importing never raises; callers check
-:data:`AVAILABLE` instead.
-"""
-
+from importlib.util import find_spec
 from pathlib import Path
 
 import torch
 
-LIBRARY_PATH = Path(__file__).resolve().parents[2] / "_flashmla_C.so"
+
+def external_flashmla_root() -> Path | None:
+    for package in ("flash_mla_ascend", "vllm_ascend_kernels"):
+        spec = find_spec(package)
+        if spec is not None and spec.origin is not None:
+            root = Path(spec.origin).parent
+            if (root / "_flashmla_C.so").is_file():
+                return root
+    return None
+
+
+_ROOT = external_flashmla_root()
+LIBRARY_PATH = None if _ROOT is None else _ROOT / "_flashmla_C.so"
 
 # Schemas registered by FlashMLA's ``csrc/api/api.cpp`` for Ascend.
 OPERATOR_NAMES = (
@@ -27,8 +34,8 @@ OPERATOR_NAMES = (
 
 def load_library() -> str | None:
     """Load the extension and return why it is unavailable, or ``None`` when it is ready."""
-    if not LIBRARY_PATH.is_file():
-        return f"FlashMLA extension not found at {LIBRARY_PATH} (it is built on Ascend 950 only)"
+    if LIBRARY_PATH is None or not LIBRARY_PATH.is_file():
+        return "FlashMLA extension not found. Install the external Ascend FlashMLA wheel."
     try:
         import torch_npu  # noqa: F401 -- loads the NPU runtime libraries the extension links against
     except ImportError as e:
