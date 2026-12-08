@@ -17,16 +17,6 @@ FORCED_REASON = "forced unavailable for the test"
 
 # Schemas of FlashMLA's csrc/api/api.cpp, used to stand in for the native extension on CPU.
 SCHEMAS = {
-    "sparse_decode_fwd": (
-        "(Tensor q, Tensor kv, Tensor indices, Tensor? topk_length, Tensor? attn_sink, "
-        "Tensor(a!)? tile_scheduler_metadata, Tensor(b!)? num_splits, Tensor? extra_kv, "
-        "Tensor? extra_indices, Tensor? extra_topk_length, int d_v, float sm_scale, "
-        "bool enable_batch_invariant=False) -> (Tensor, Tensor, Tensor(a)?, Tensor(b)?)"
-    ),
-    "sparse_prefill_fwd": (
-        "(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, "
-        "Tensor? topk_length) -> Tensor[]"
-    ),
     "fused_norm_rope_attn_rope_cast_fwd": (
         "(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, "
         "Tensor? topk_length, bool enable_q_norm, float rms_norm_eps, Tensor token_positions, "
@@ -41,16 +31,10 @@ SCHEMAS = {
         "int rope_dim, Tensor cos_sin_cache, int n_wv_group, int num_per_channels, "
         "bool use_tma_aligned_col_major_sf, bool round_sf, bool use_packed_ue8m0) -> Tensor[]"
     ),
-    "permute_q_b_proj": "(Tensor q_b_proj, Tensor scale_factors, int h_q, int d_q) -> Tensor[]",
-    "permute_wv_proj": "(Tensor wv_proj, Tensor scale_factors, int wv_group_size, int d_o) -> Tensor[]",
 }
 OUTPUT_COUNTS = {
-    "sparse_decode_fwd": 2,  # plus the two optional scheduler tensors
-    "sparse_prefill_fwd": 3,
     "fused_norm_rope_attn_rope_cast_fwd": 4,
     "fused_norm_rope_attn_rope_cast_decode": 3,
-    "permute_q_b_proj": 2,
-    "permute_wv_proj": 2,
 }
 CALLS = {}
 
@@ -58,13 +42,7 @@ CALLS = {}
 def fake_kernel(name):
     def kernel(*args):
         CALLS[name] = args
-        outputs = [torch.zeros(1) for _ in range(OUTPUT_COUNTS[name])]
-        if name == "sparse_decode_fwd":
-            # Optional mutable arguments: hand back the caller's tensors when provided.
-            meta = args[5] if args[5] is not None else torch.zeros(1, 8, dtype=torch.int32)
-            splits = args[6] if args[6] is not None else torch.zeros(2, dtype=torch.int32)
-            return (*outputs, meta, splits)
-        return outputs
+        return [torch.zeros(1) for _ in range(OUTPUT_COUNTS[name])]
 
     return kernel
 
@@ -72,8 +50,7 @@ def fake_kernel(name):
 def import_package(monkeypatch, available):
     """Import the shim as a standalone package so that vLLM itself is not needed on CPU.
 
-    ``_load`` runs its real probe first; the branch ``__init__`` takes afterwards is then
-    forced, so the tests do not depend on whether this machine has the extension.
+    Override the probe result so the wrappers can be tested without native FlashMLA.
     """
     spec = importlib.util.spec_from_file_location(
         PACKAGE_NAME, PACKAGE_DIR / "__init__.py", submodule_search_locations=[str(PACKAGE_DIR)]
@@ -113,49 +90,28 @@ def fake_ops(monkeypatch):
         yield from import_package(monkeypatch, available=True)
 
 
-def sparse_decode_inputs(heads=64):
-    q = torch.zeros(2, 1, heads, 512)
-    k_cache = torch.zeros(8, 64, 1, 528)
-    indices = torch.zeros(2, 1, 32, dtype=torch.int32)
-    return q, k_cache, indices
-
-
-def test_package_exports_the_ascend_operators(package):
-    assert tuple(SCHEMAS) == package.OPERATOR_NAMES
-    assert package.AVAILABLE is False and package.is_flashmla_available() is False
-    assert package.fused_norm_rope_attn_rope_cast.prefill.__module__ == (
-        f"{PACKAGE_NAME}.fused_norm_rope_attn_rope_cast"
-    )
-    for name in package.__all__:
-        assert hasattr(package, name), name
-
-
-def test_unavailable_names_are_stubs(package):
-    """Without the extension every operator name is the raising stub, never a wrapper."""
-    for name in (
-        "get_mla_metadata",
-        "flash_mla_with_kvcache",
-        "flash_mla_sparse_fwd",
-        "prefill",
-        "decode",
-        "permute_q_b_proj",
-        "permute_wv_proj",
-    ):
-        assert getattr(package, name) is package._raise_flashmla_unavailable, name
-    assert not hasattr(package.FlashMLASchedMeta, "Config")  # the placeholder, not the dataclass
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_unavailable_backend_reports_its_load_failure(package, phase):
+    assert not package.is_flashmla_available()
+    input_tensor = torch.zeros(1)
     with pytest.raises(RuntimeError, match=FORCED_REASON):
-        package.flash_mla_sparse_fwd(torch.zeros(1), torch.zeros(1), torch.zeros(1), 1.0)
-    with pytest.raises(RuntimeError, match=FORCED_REASON):
-        package.get_mla_metadata()
-    package.FlashMLASchedMeta()  # the placeholder stays instantiable for annotations
-
-
-def test_available_names_are_the_wrappers(fake_ops):
-    interface = importlib.import_module(f"{PACKAGE_NAME}.flash_mla_interface")
-    assert fake_ops.FlashMLASchedMeta is interface.FlashMLASchedMeta
-    assert fake_ops.flash_mla_sparse_fwd is interface.flash_mla_sparse_fwd
-    assert fake_ops.flash_mla_with_kvcache is interface.flash_mla_with_kvcache
-    assert fake_ops.get_mla_metadata is interface.get_mla_metadata
+        getattr(package, phase)(
+            True,
+            1e-6,
+            input_tensor,
+            False,
+            64,
+            input_tensor,
+            8,
+            32,
+            True,
+            True,
+            True,
+            input_tensor,
+            input_tensor,
+            input_tensor,
+            0.5,
+        )
 
 
 def test_load_library_reports_a_missing_extension(package, monkeypatch, tmp_path):
@@ -196,102 +152,26 @@ def test_load_library_checks_every_operator(fake_ops, monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     assert fake_ops._load.load_library() is None
     assert loaded == [str(library)]
-    monkeypatch.setattr(fake_ops._load, "OPERATOR_NAMES", ("sparse_prefill_fwd", "missing_op"))
+    assert tuple(fake_ops._load.OPERATOR_NAMES) == tuple(SCHEMAS)
+    prefill_only = SimpleNamespace(fused_norm_rope_attn_rope_cast_fwd=lambda: None)
+    monkeypatch.setattr(torch.ops, "flash_mla", prefill_only)
     reason = fake_ops._load.load_library()
-    assert reason is not None and "flash_mla::missing_op" in reason
-    assert "sparse_prefill_fwd" not in reason
+    assert reason is not None and "flash_mla::fused_norm_rope_attn_rope_cast_decode" in reason
+    assert "flash_mla::fused_norm_rope_attn_rope_cast_fwd" not in reason
 
 
-def test_sparse_prefill_forwards_arguments(fake_ops):
-    q, kv, indices, sink, topk_length = (torch.zeros(i) for i in range(1, 6))
-    out = fake_ops.flash_mla_sparse_fwd(q, kv, indices, 0.5)
-    assert isinstance(out, tuple) and len(out) == 3
-    assert CALLS["sparse_prefill_fwd"] == (q, kv, indices, 0.5, 512, None, None)
-    fake_ops.flash_mla_sparse_fwd(q, kv, indices, 0.25, 256, sink, topk_length)
-    assert CALLS["sparse_prefill_fwd"] == (q, kv, indices, 0.25, 256, sink, topk_length)
-
-
-def test_sparse_decode_allocates_and_reuses_scheduler_metadata(fake_ops):
-    sched_meta, extra = fake_ops.get_mla_metadata("ignored")
-    assert extra is None and not sched_meta.have_initialized
-    q, k_cache, indices = sparse_decode_inputs()
-
-    out, lse = fake_ops.flash_mla_with_kvcache(q, k_cache, None, None, 512, sched_meta, indices=indices)
-    args = CALLS["sparse_decode_fwd"]
-    assert args[:2] == (q, k_cache) and args[2] is indices
-    assert args[3:10] == (None,) * 7  # no sink, no scheduler tensors yet, no extra cache
-    assert args[10:12] == (512, 512**-0.5) and len(args) == 12  # the default flag is elided
-    assert len(out) == 1 and len(lse) == 1
-    assert sched_meta.have_initialized
-    assert sched_meta.tile_scheduler_metadata.shape == (1, 8) and sched_meta.num_splits.shape == (2,)
-    assert sched_meta.config.topk == 32 and sched_meta.config.b == 2 and sched_meta.config.h_q == 64
-    assert sched_meta.config.page_block_size == 64 and sched_meta.config.h_k == 1
-    assert sched_meta.config.extra_page_block_size is None and sched_meta.config.extra_topk is None
-
-    meta, splits = sched_meta.tile_scheduler_metadata, sched_meta.num_splits
-    fake_ops.flash_mla_with_kvcache(q, k_cache, None, None, 512, sched_meta, softmax_scale=0.25, indices=indices)
-    args = CALLS["sparse_decode_fwd"]
-    assert args[5] is meta and args[6] is splits and args[11] == 0.25
-
-    # enable_batch_invariant differs from the first call on the same sched_meta.
-    with pytest.raises(AssertionError, match="enable_batch_invariant"):
-        fake_ops.flash_mla_with_kvcache(
-            q, k_cache, None, None, 512, sched_meta, indices=indices, enable_batch_invariant=True
-        )
-    fresh, _ = fake_ops.get_mla_metadata()
-    fake_ops.flash_mla_with_kvcache(q, k_cache, None, None, 512, fresh, indices=indices, enable_batch_invariant=True)
-    assert CALLS["sparse_decode_fwd"][12] is True
-
-
-def test_sparse_decode_rejects_inconsistent_reuse(fake_ops):
-    q, k_cache, indices = sparse_decode_inputs()
-    sched_meta, _ = fake_ops.get_mla_metadata()
-    fake_ops.flash_mla_with_kvcache(q, k_cache, None, None, 512, sched_meta, indices=indices)
-    with pytest.raises(AssertionError, match="h_q"):
-        fake_ops.flash_mla_with_kvcache(
-            sparse_decode_inputs(heads=128)[0], k_cache, None, None, 512, sched_meta, indices=indices
-        )
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"indices": None},
-        {"indices": "idx", "causal": True},
-        {"indices": "idx", "is_fp8_kvcache": False},
-        {"indices": "idx", "num_splits": "splits"},
-    ],
-)
-def test_sparse_decode_validates_arguments(fake_ops, kwargs):
-    q, k_cache, indices = sparse_decode_inputs()
-    sched_meta, _ = fake_ops.get_mla_metadata()
-    for key, value in kwargs.items():
-        if value == "idx":
-            kwargs[key] = indices
-        elif value == "splits":
-            kwargs[key] = torch.zeros(3, dtype=torch.int32)
-    with pytest.raises(AssertionError):
-        fake_ops.flash_mla_with_kvcache(q, k_cache, None, None, 512, sched_meta, **kwargs)
-    with pytest.raises(AssertionError, match="FlashMLASchedMeta"):
-        fake_ops.flash_mla_with_kvcache(q, k_cache, None, None, 512, object(), indices=indices)
-
-
-def test_fused_and_permute_wrappers_forward_arguments(fake_ops):
-    fused = fake_ops.fused_norm_rope_attn_rope_cast
-    # The package re-exports the fused entry points as flat names as well.
-    assert (fake_ops.prefill, fake_ops.decode) == (fused.prefill, fused.decode)
-    assert (fake_ops.permute_q_b_proj, fake_ops.permute_wv_proj) == (fused.permute_q_b_proj, fused.permute_wv_proj)
+def test_fused_wrappers_forward_arguments(fake_ops):
     tensors = [torch.zeros(i) for i in range(1, 11)]
     q, kv, indices, sink, topk_length, extra_kv, extra_indices, extra_topk_length, positions, cos_sin = tensors
     norm_and_cast = (True, 1e-6, positions, False, 64, cos_sin, 8, 32, True, True, True)
 
-    out = fused.prefill(*norm_and_cast, q, kv, indices, 0.5)
+    out = fake_ops.prefill(*norm_and_cast, q, kv, indices, 0.5)
     assert isinstance(out, tuple) and len(out) == 4
     assert CALLS["fused_norm_rope_attn_rope_cast_fwd"] == (q, kv, indices, 0.5, 512, None, None, *norm_and_cast)
-    fused.prefill(*norm_and_cast, q, kv, indices, 0.25, 256, sink, topk_length)
+    fake_ops.prefill(*norm_and_cast, q, kv, indices, 0.25, 256, sink, topk_length)
     assert CALLS["fused_norm_rope_attn_rope_cast_fwd"] == (q, kv, indices, 0.25, 256, sink, topk_length, *norm_and_cast)
 
-    out = fused.decode(*norm_and_cast, q, kv, indices, 0.5)
+    out = fake_ops.decode(*norm_and_cast, q, kv, indices, 0.5)
     assert isinstance(out, tuple) and len(out) == 3
     assert CALLS["fused_norm_rope_attn_rope_cast_decode"] == (
         q,
@@ -306,7 +186,7 @@ def test_fused_and_permute_wrappers_forward_arguments(fake_ops):
         None,
         *norm_and_cast,
     )
-    fused.decode(
+    fake_ops.decode(
         *norm_and_cast, q, kv, indices, 0.25, 256, sink, topk_length, extra_kv, extra_indices, extra_topk_length
     )
     assert CALLS["fused_norm_rope_attn_rope_cast_decode"] == (
@@ -322,9 +202,3 @@ def test_fused_and_permute_wrappers_forward_arguments(fake_ops):
         extra_topk_length,
         *norm_and_cast,
     )
-
-    weight, scale_factors = torch.zeros(1), torch.zeros(2)
-    assert len(fused.permute_q_b_proj((weight, scale_factors), 128, 192)) == 2
-    assert CALLS["permute_q_b_proj"] == (weight, scale_factors, 128, 192)
-    assert len(fused.permute_wv_proj((weight, scale_factors), 16, 128)) == 2
-    assert CALLS["permute_wv_proj"] == (weight, scale_factors, 16, 128)

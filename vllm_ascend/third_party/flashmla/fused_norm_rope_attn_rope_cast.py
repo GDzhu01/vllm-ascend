@@ -3,9 +3,8 @@
 """Fused Q Norm + Q RoPE + Core Attn + O RoPE + O Cast operators of FlashMLA.
 
 Adapted from ``flash_mla/fused_norm_rope_attn_rope_cast.py`` of
-https://github.com/deepseek-ai/FlashMLA for DeepSeek-V4.1. On Ascend, ``permute_q_b_proj`` and
-``permute_wv_proj`` are no-ops, and the returned scale factors are packed two per int16 instead
-of four per int32, i.e. in the layout the Ascend DeepGEMM consumes.
+https://github.com/deepseek-ai/FlashMLA for DeepSeek-V4.1. Ascend returns
+scale factors packed two per int16 for DeepGEMM.
 """
 
 import torch
@@ -74,7 +73,7 @@ def prefill(
     Returns:
         - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result
           (wv_group_size = h_q / n_wv_group)
-        - out_sf: [s_q, n_wv_group, wv_group_size * d_v / (32*4)], int32, scaling factor. Always
+        - out_sf: [s_q, n_wv_group, wv_group_size * d_v / (32*2)], int16, scaling factor. Always
           stored in the per-32 scaled format (num_per_channels is always 32)
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float
@@ -149,7 +148,7 @@ def decode(
         use_packed_ue8m0: must be True
 
     Args (Core Attn):
-        q: [s_q, h_q, d_qk], bfloat16. Already permuted by permute_q_b_proj
+        q: [s_q, h_q, d_qk], bfloat16
         k_cache: [num_blocks, page_block_size, h_kv, bytes_per_token], fp8_e4m3 (or int8/uint8).
             h_kv must be 1. Paged quantized KV cache. The format is detected from bytes_per_token:
             528 (V4.1 fp8) or 288 (V4.1 with fp4 e2m1 + per-16 e4m3 scales; only valid for
@@ -169,7 +168,7 @@ def decode(
     Returns:
         - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result
           (wv_group_size = h_q / n_wv_group)
-        - out_sf: [s_q, n_wv_group, wv_group_size * d_v / (32*4)], int32, scaling factor. Always
+        - out_sf: [s_q, n_wv_group, wv_group_size * d_v / (32*2)], int16, scaling factor. Always
           stored in the per-32 scaled format (num_per_channels is always 32)
         - lse: [s_q, h_q], float
     """
@@ -197,58 +196,3 @@ def decode(
         use_packed_ue8m0=use_packed_ue8m0,
     )
     return out_fp8, out_sf, lse
-
-
-def permute_q_b_proj(
-    weight_and_sf: tuple[torch.Tensor, torch.Tensor],
-    h_q: int,
-    d_q: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Permute the layout of the q_b_proj weight and its scale factors for the fused kernels.
-
-    Args:
-        weight_and_sf: (q_b_proj, q_b_sf), where
-        - q_b_proj: [h_q*d_q, q_lora_rank], fp8_e4m3, the weight in its original layout
-        - q_b_sf: [h_q*d_q, q_lora_rank/(gran*4)], int32, the scale factors in their original
-          layout (DeepGEMM format, i.e. contiguous on the first dim). gran = q_lora_rank /
-          (4 * q_b_sf.size(1)) and must be 32 or 128
-        h_q: int, the number of Q heads
-        d_q: int, the Q head dimension
-
-    Returns:
-        - q_b_proj_permuted: [h_q*d_q, q_lora_rank], fp8_e4m3
-        - scale_factors_permuted: [h_q*d_q, q_lora_rank/(gran*4)], int32 (with the same gran as
-          q_b_sf)
-    """
-    return tuple(
-        get_op("permute_q_b_proj")(q_b_proj=weight_and_sf[0], scale_factors=weight_and_sf[1], h_q=h_q, d_q=d_q)
-    )
-
-
-def permute_wv_proj(
-    weight_and_sf: tuple[torch.Tensor, torch.Tensor],
-    wv_group_size: int,
-    d_o: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Permute the layout of the wv_proj weight and its scale factors for the fused kernels.
-
-    Note: the input scale granularity must be 32, and the output scale granularity is always 32.
-
-    Args:
-        weight_and_sf: (wv_proj, wv_sf), where
-        - wv_proj: [n_wv_group, d_proj_out, wv_group_size * d_o], fp8_e4m3, the weight in its
-          original layout (n_wv_group = wv_proj.size(0) and d_proj_out = wv_proj.size(1))
-        - wv_sf: [n_wv_group, d_proj_out, (wv_group_size * d_o)/32/4], int32, the scale factors in
-          their original layout (DeepGEMM format, i.e. contiguous on the second dim)
-        wv_group_size: int, the number of O heads per WV group
-        d_o: int, the O head dimension
-
-    Returns:
-        - wv_proj_permuted: the same shape as wv_proj, fp8_e4m3
-        - scale_factors_permuted: [n_wv_group, d_proj_out, (wv_group_size * d_o)/32/4], int32
-    """
-    return tuple(
-        get_op("permute_wv_proj")(
-            wv_proj=weight_and_sf[0], scale_factors=weight_and_sf[1], wv_group_size=wv_group_size, d_o=d_o
-        )
-    )

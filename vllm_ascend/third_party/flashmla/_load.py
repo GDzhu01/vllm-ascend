@@ -21,14 +21,10 @@ def external_flashmla_root() -> Path | None:
 _ROOT = external_flashmla_root()
 LIBRARY_PATH = None if _ROOT is None else _ROOT / "_flashmla_C.so"
 
-# Schemas registered by FlashMLA's ``csrc/api/api.cpp`` for Ascend.
+# Dispatcher schemas called by the V4.1 FlashMLA backend.
 OPERATOR_NAMES = (
-    "sparse_decode_fwd",
-    "sparse_prefill_fwd",
     "fused_norm_rope_attn_rope_cast_fwd",
     "fused_norm_rope_attn_rope_cast_decode",
-    "permute_q_b_proj",
-    "permute_wv_proj",
 )
 
 
