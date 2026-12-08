@@ -865,7 +865,8 @@ that includes that change to get the optimization with the same serving flags.
     `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
     MXFP8 output projection. Install the Ascend FlashMLA and DeepGEMM wheels
     for the image's Torch and CANN versions. Provide the matching projection
-    cache before startup. See the [FlashMLA wheel guide](https://github.com/vllm-project/vllm-ascend/tree/main/tools/flashmla).
+    cache before startup. The A5 Dockerfiles accept exact wheel URLs through
+    `FLASHMLA_WHEEL` and `DEEPGEMM_WHEEL`.
 
     ###### 950DT PCP Prefill (Experimental)
 
