@@ -12,9 +12,9 @@ MX_GROUP_SIZE = 32
 
 
 def load_deepgemm():
-    from vllm_ascend.third_party.deepgemm import load_deepgemm as load_external
+    from vllm_ascend.third_party.deepgemm import load_deepgemm_for_flashmla
 
-    return load_external()
+    return load_deepgemm_for_flashmla()
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_c2_project", mutates_args=())
