@@ -18,9 +18,9 @@ SWA_KV_WIDTH = 512
 MX_GROUP_SIZE = 32
 
 
-# DeepGEMM specializes one single-tile kernel per 16 rows and passes the actual M at launch.
+# Native DeepGEMM specializes single tiles in steps of 16 rows up to 256.
 _WO_TILE_ROWS = 16
-WO_MAX_ROWS = 256
+_WO_MAX_TILE_ROWS = 256
 
 
 def scan_wo(dg):
@@ -33,7 +33,9 @@ def scan_wo(dg):
         torch.empty((5120, 8192), dtype=torch.float8_e4m3fn),
         torch.empty((128, 5120), dtype=torch.int16).T,
     )
-    for rows in range(_WO_TILE_ROWS, WO_MAX_ROWS + 1, _WO_TILE_ROWS):
+    single_tile_rows = range(_WO_TILE_ROWS, _WO_MAX_TILE_ROWS + 1, _WO_TILE_ROWS)
+    # Every larger M uses the same 256-row multi-tile specialization.
+    for rows in (*single_tile_rows, _WO_MAX_TILE_ROWS + 1):
         x = (
             torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn),
             torch.empty((8, 64, rows), dtype=torch.int16).permute(2, 0, 1),

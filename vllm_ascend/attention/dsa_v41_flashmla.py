@@ -30,7 +30,6 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
 )
 from vllm_ascend.models.deepseek_v41.input_projections import (
     MX_GROUP_SIZE,
-    WO_MAX_ROWS,
     load_deepgemm,
     scan_projection_kernels,
 )
@@ -143,14 +142,7 @@ def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.
     project = load_deepgemm().experimental.v41f_wv_o_proj
     wa = (projector.wo_a.weight, projector.wo_a.weight_scale)
     wb = (projector.wo_b.weight, projector.wo_b.weight_scale)
-    rows = values.shape[0]
-    if rows <= WO_MAX_ROWS:
-        project((values, scale), wa, wb, out)
-        return
-    for start in range(0, rows, WO_MAX_ROWS):
-        stop = start + WO_MAX_ROWS
-        # Preserve the parent's scale pitch in the chunk views.
-        project((values[start:stop], scale[start:stop]), wa, wb, out[start:stop])
+    project((values, scale), wa, wb, out)
 
 
 class FlashMLAPrefillWorkspace(NamedTuple):

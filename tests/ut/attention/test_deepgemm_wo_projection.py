@@ -15,7 +15,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDy
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 
-def test_wo_build_and_lookup_use_the_same_single_tile_keys(monkeypatch):
+def test_wo_build_and_lookup_cover_single_and_multiple_tiles(monkeypatch):
     native = Mock()
     native.get_num_sms.return_value = 32
     native.get_dry_run.return_value = False
@@ -26,7 +26,7 @@ def test_wo_build_and_lookup_use_the_same_single_tile_keys(monkeypatch):
         scan_projection_kernels(dg, 0, cache_only=cache_only, c2_rows=0, qkv_rows=0, wo=True)
 
     calls = dg.experimental.v41f_wv_o_proj.call_args_list
-    rows = list(range(16, 257, 16))
+    rows = [*range(16, 257, 16), 257]
     assert [call.args[0][0].shape[0] for call in calls] == rows + rows
     for call in calls:
         (_, scale), wa, wb, out = call.args
@@ -74,8 +74,8 @@ def test_fused_wo_keeps_one_weight_storage(name, rows, cols, shape, scale_stride
     assert layer.weight_scale.reshape(-1)[0].item() == 0x8080 - 65536
 
 
-@pytest.mark.parametrize(("rows", "chunks"), [(256, [256]), (257, [256, 1]), (8193, [256] * 32 + [1])])
-def test_fused_wo_decode_chunks_stay_within_precompiled_rows(monkeypatch, rows, chunks):
+@pytest.mark.parametrize("rows", [256, 257, 1024])
+def test_fused_wo_submits_all_rows_in_one_call(monkeypatch, rows):
     dg = Mock()
     monkeypatch.setattr(wo, "load_deepgemm", lambda: dg)
     values = torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn, device="meta")
@@ -88,16 +88,11 @@ def test_fused_wo_decode_chunks_stay_within_precompiled_rows(monkeypatch, rows, 
 
     wo.project_wo(projector, values, scale, output)
 
-    calls = dg.experimental.v41f_wv_o_proj.call_args_list
-    assert len(calls) == len(chunks)
-    for index, (call, size) in enumerate(zip(calls, chunks, strict=True)):
-        (x, sf), wa, wb, out = call.args
-        start = index * 256
-        assert x.shape[0] == sf.shape[0] == out.shape[0] == size
-        assert sf.stride() == scale.stride() and sf.storage_offset() == start
-        assert out.storage_offset() == start * 5120
-        assert wa == (projector.wo_a.weight, projector.wo_a.weight_scale)
-        assert wb == (projector.wo_b.weight, projector.wo_b.weight_scale)
+    dg.experimental.v41f_wv_o_proj.assert_called_once()
+    (x, sf), wa, wb, out = dg.experimental.v41f_wv_o_proj.call_args.args
+    assert x is values and sf is scale and out is output
+    assert wa == (projector.wo_a.weight, projector.wo_a.weight_scale)
+    assert wb == (projector.wo_b.weight, projector.wo_b.weight_scale)
 
 
 @pytest.mark.parametrize("cores", [24, 32])
