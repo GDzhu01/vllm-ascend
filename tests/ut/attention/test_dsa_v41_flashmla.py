@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -40,6 +41,51 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
     attn.flashmla_prefill_qkv = False
     assert impl._project_prefill_qkv(attn, rows, metadata) is None
     project.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["parent", "parent_callback", "projected"])
+def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, path):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.multistream_dsv4_dsa_overlap = True
+    impl.role = SimpleNamespace(is_index_source=False)
+    hidden = torch.ones(1, 4)
+    q = torch.ones(1, 1, 4)
+    projected = (hidden, hidden) if path == "projected" else None
+    metadata = SimpleNamespace(swa=SimpleNamespace(num_actual_tokens=1), rope=lambda *_: (None, None))
+    effects = Mock()
+    effects.indexer.return_value = None
+    parent_qkv = Mock(return_value=(q, hidden, effects.finish if path == "parent_callback" else None))
+    monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_multistream_qkv", parent_qkv)
+    monkeypatch.setattr(impl, "_fused_qkv", lambda *_: None)
+    monkeypatch.setattr(impl, "_project_prefill_qkv", lambda *_: projected)
+    monkeypatch.setattr(impl, "_prepare_indexer_inputs", effects.indexer)
+    monkeypatch.setattr(impl, "_prepare_compressed_cache", effects.compress)
+    monkeypatch.setattr(impl, "_write_swa_cache", effects.write)
+
+    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"))
+    if projected is not None:
+        stream = Mock()
+        monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
+        monkeypatch.setattr(dsa_v41_flashmla, "dsv4_dsa_overlap_stream", Mock())
+        monkeypatch.setattr(dsa_v41_flashmla, "npu_stream_switch", lambda _: nullcontext())
+        monkeypatch.setattr(impl, "_write_swa_cache_on_main_stream", lambda *_: True)
+        monkeypatch.setattr(impl, "_apply_rotary", lambda *_: None)
+        wq_b = SimpleNamespace(quantize=lambda qr: (qr, None), matmul=Mock(return_value=q.flatten(1)))
+        attn.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_b=wq_b)))
+        attn.wq_b = SimpleNamespace(bias=None)
+        attn.head_dim = 4
+        attn.q_norm = attn.kv_norm = torch.nn.Identity()
+
+    actual_q, _ = impl._preprocess(attn, hidden, metadata, metadata)
+
+    torch.testing.assert_close(actual_q, q)
+    expected = ["indexer", "compress"]
+    if path == "parent_callback":
+        expected.insert(0, "finish")
+    elif path == "projected":
+        expected.insert(0, "write")
+    assert [call[0] for call in effects.mock_calls] == expected
+    assert parent_qkv.call_count == (0 if projected is not None else 1)
 
 
 @pytest.mark.parametrize(

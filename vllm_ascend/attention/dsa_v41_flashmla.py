@@ -363,7 +363,11 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         if fused_qkv is not None:
             q, qr = fused_qkv
         elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa, projected=prefill_qkv)
+            q, qr, finish_swa_cache_write = self._multistream_qkv(
+                attn, hidden_states, cos, sin, local_metadata.swa, projected=prefill_qkv
+            )
+            if finish_swa_cache_write is not None:
+                finish_swa_cache_write()
         else:
             if hidden_states.shape[0]:
                 q_a = attn.wq_a(hidden_states) if prefill_qkv is None else prefill_qkv[0]
@@ -415,7 +419,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
-        return q, qr
+        return q, qr, None
 
     def _compress_and_write_caches(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
