@@ -23,9 +23,9 @@ block zero map to slot -1.
 
 The row-building and sharing algorithms are adapted from the linfeng-yuan
 vLLM-Ascend fork at `59943b9`. The reference address calculation is
-`block_table[request, logical_index // page_size] * page_size
-+ logical_index % page_size`. The single-card test checks exact outputs at
-both page sizes with multiple requests, padding, and invalid slots.
+`block_table[request, logical_index // page_size] * page_size + logical_index % page_size`.
+The single-card test checks exact outputs at both page sizes with multiple
+requests, padding, and invalid slots.
 
 ```bash
 pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dsv41_flashmla_decode_metadata.py
