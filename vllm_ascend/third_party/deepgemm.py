@@ -33,12 +33,6 @@ def _deepgemm_module_name() -> str | None:
 
 
 @cache
-def has_external_deepgemm() -> bool:
-    """Check optional runtime packages without registering a native extension."""
-    return _deepgemm_module_name() is not None and importlib.util.find_spec("tilelang") is not None
-
-
-@cache
 def load_deepgemm():
     """Load once per worker from the installed Ascend operator distribution."""
     import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension

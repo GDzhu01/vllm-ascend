@@ -16,25 +16,6 @@ from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.models.deepseek_v41 import cache_config, input_projections, model
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
-from vllm_ascend.third_party import deepgemm
-
-
-def test_flashmla_projection_coverage_keeps_decode_on_prefill_cache_miss(monkeypatch):
-    class CacheMiss(RuntimeError):
-        pass
-
-    def scan(_, device, *, cache_only, c2_rows, qkv_rows):
-        assert device == "test-950" and cache_only
-        if c2_rows == 16384 or qkv_rows == 16384:
-            raise CacheMiss("large rows absent")
-
-    monkeypatch.setattr(deepgemm, "has_external_deepgemm", lambda: True)
-    monkeypatch.setattr(
-        input_projections, "load_deepgemm", lambda: SimpleNamespace(_C=SimpleNamespace(ProjectionCacheMiss=CacheMiss))
-    )
-    monkeypatch.setattr(input_projections, "scan_projection_kernels", scan)
-    check = input_projections.projection_cache_coverage.__wrapped__
-    assert check("test-950") == (8192, True, False)
 
 
 def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
@@ -49,7 +30,7 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
         ),
     )
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
-    rows = torch.empty((16384, 1), dtype=torch.bfloat16)
+    rows = torch.empty((16385, 1), dtype=torch.bfloat16)
     metadata = SimpleNamespace(swa=SimpleNamespace(num_prefills=2))
     project = Mock(return_value=(object(), object()))
     monkeypatch.setattr(input_projections, "project_qkv", project)

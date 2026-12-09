@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,35 +9,8 @@ import torch
 from torch import nn
 
 from vllm_ascend.attention import dsa_v41_flashmla as wo
-from vllm_ascend.models.deepseek_v41.input_projections import scan_projection_kernels
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
-
-
-def test_wo_build_and_lookup_cover_single_and_multiple_tiles(monkeypatch):
-    native = Mock()
-    native.get_num_sms.return_value = 32
-    native.get_dry_run.return_value = False
-    dg = Mock(_C=native)
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), raising=False)
-
-    for cache_only in (False, True):
-        scan_projection_kernels(dg, 0, cache_only=cache_only, c2_rows=0, qkv_rows=0, wo=True)
-
-    calls = dg.experimental.v41f_wv_o_proj.call_args_list
-    rows = [*range(16, 257, 16), 257]
-    assert [call.args[0][0].shape[0] for call in calls] == rows + rows
-    for call in calls:
-        (_, scale), wa, wb, out = call.args
-        assert scale.stride(0) == 1 and out.device.type == "meta"
-        assert wa[1].stride() == (64 * 1024, 1, 1024)
-        assert wb[1].stride() == (1, 5120)
-    assert [call.args for call in native.set_projection_cache_only.call_args_list] == [
-        (False,),
-        (False,),
-        (True,),
-        (False,),
-    ]
 
 
 @pytest.mark.parametrize(
@@ -93,38 +65,3 @@ def test_fused_wo_submits_all_rows_in_one_call(monkeypatch, rows):
     assert x is values and sf is scale and out is output
     assert wa == (projector.wo_a.weight, projector.wo_a.weight_scale)
     assert wb == (projector.wo_b.weight, projector.wo_b.weight_scale)
-
-
-@pytest.mark.parametrize("cores", [24, 32])
-def test_fused_wo_warmup_failure_stops_startup(monkeypatch, cores):
-    device = torch.device("meta")
-    native = SimpleNamespace(get_num_sms=lambda: cores)
-    monkeypatch.setattr(wo, "load_deepgemm", lambda: SimpleNamespace(_C=native))
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), raising=False)
-    scan = Mock(side_effect=RuntimeError("compiler failed"))
-    monkeypatch.setattr(wo, "scan_projection_kernels", scan)
-
-    with pytest.raises(RuntimeError, match="32 Cube cores" if cores == 24 else "warmup failed"):
-        wo.warmup_wo(device)
-
-    if cores == 32:
-        scan.assert_called_once_with(wo.load_deepgemm(), device, cache_only=False, c2_rows=0, qkv_rows=0, wo=True)
-    else:
-        scan.assert_not_called()
-
-
-def test_fused_wo_warmup_scans_once_per_device(monkeypatch):
-    dg = Mock()
-    dg._C.get_num_sms.return_value = 32
-    monkeypatch.setattr(wo, "load_deepgemm", lambda: dg)
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), raising=False)
-    scan = Mock()
-    monkeypatch.setattr(wo, "scan_projection_kernels", scan)
-    device = torch.device("meta:0")
-    wo.warmup_wo.cache_clear()
-    try:
-        wo.warmup_wo(device)
-        wo.warmup_wo(device)
-        scan.assert_called_once_with(dg, device, cache_only=False, c2_rows=0, qkv_rows=0, wo=True)
-    finally:
-        wo.warmup_wo.cache_clear()

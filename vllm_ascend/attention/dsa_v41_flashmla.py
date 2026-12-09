@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the complete native FlashMLA attention forward for Ascend 950."""
 
-from functools import cache
-from time import perf_counter
 from typing import NamedTuple
 
 import numpy as np
@@ -11,7 +9,6 @@ import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
-from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -31,7 +28,6 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
 from vllm_ascend.models.deepseek_v41.input_projections import (
     MX_GROUP_SIZE,
     load_deepgemm,
-    scan_projection_kernels,
 )
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
@@ -44,30 +40,11 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
-_WO_CUBE_CORES = 32
 _WO_GROUPS = 8
 _WO_GROUP_IN = 4096
 _WO_GROUP_OUT = 1024
 _WO_HIDDEN = 5120
 _WO_MID = _WO_GROUPS * _WO_GROUP_OUT
-
-
-@cache
-def warmup_wo(device: torch.device) -> None:
-    """Populate missing fused Decode kernels before dummy runs and graph capture."""
-    dg = load_deepgemm()
-    with torch.npu.device(device):
-        if dg._C.get_num_sms() != _WO_CUBE_CORES:
-            raise RuntimeError("FlashMLA fused Wo on PD Decode requires 32 Cube cores")
-    started = perf_counter()
-    try:
-        scan_projection_kernels(dg, device, cache_only=False, c2_rows=0, qkv_rows=0, wo=True)
-    except RuntimeError as exc:
-        raise RuntimeError(
-            "FlashMLA fused Wo warmup failed. Make the matching CANN compiler and a writable "
-            "DeepGEMM cache available, or install a wheel with precompiled FlashMLA projections."
-        ) from exc
-    logger.info("FlashMLA fused Wo warmup on %s took %.2fs", device, perf_counter() - started)
 
 
 def prepare_wo_weight(layer, block_size: int) -> None:
@@ -273,23 +250,23 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
 
     def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
-        from vllm_ascend.models.deepseek_v41.input_projections import DECODE_QKV_MAX_ROWS, project_decode_qkv
+        from vllm_ascend.models.deepseek_v41.input_projections import project_decode_qkv
 
         if (
-            0 < hidden_states.shape[0] <= DECODE_QKV_MAX_ROWS
+            hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
-            and getattr(attn, "flashmla_decode_qkv", False)
+            and hasattr(attn, "packed_qkv_weight")
             and self._pure_decode(local_metadata.swa)
         ):
             return project_decode_qkv(self, attn, hidden_states, local_metadata.swa, local_metadata.positions)
         return None
 
     def _project_prefill_qkv(self, attn, hidden_states, local_metadata):
-        from vllm_ascend.models.deepseek_v41.input_projections import PREFILL_QKV_MAX_ROWS, project_qkv
+        from vllm_ascend.models.deepseek_v41.input_projections import project_qkv
 
         if (
             local_metadata.swa.num_prefills > 0
-            and 0 < hidden_states.shape[0] <= PREFILL_QKV_MAX_ROWS
+            and hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
             and getattr(attn, "flashmla_prefill_qkv", False)
         ):
@@ -333,7 +310,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return (
             compressor.c2_projection_weight is not None
             and hidden_states.dtype == torch.bfloat16
-            and 0 < hidden_states.shape[0] <= getattr(compressor, "flashmla_c2_rows", 0)
+            and hidden_states.shape[0] > 0
         )
 
     @staticmethod

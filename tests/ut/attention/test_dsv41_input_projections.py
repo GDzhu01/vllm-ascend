@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41 import input_projections
@@ -42,21 +42,12 @@ def test_c2_fake_projection_uses_fp32_accumulation_output():
     assert result.dtype == torch.float32 and result.shape == (128, 1024)
 
 
-def test_projection_scan_matches_c2_rows_and_padded_decode_layout(monkeypatch):
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), raising=False)
+def test_c2_projection_propagates_the_native_failure(monkeypatch):
     native = Mock()
-    native.get_dry_run.return_value = False
-    dg = Mock(_C=native)
-
-    input_projections.scan_projection_kernels(dg, 0, cache_only=True, c2_rows=3, qkv_rows=64)
-
-    assert [call.args[0].shape[0] for call in dg.bf16_gemm_nt.call_args_list] == [1, 2, 3]
-    for rows, call in zip((32, 64), dg.fp8_fp4_gemm_nt.call_args_list, strict=True):
-        (source, scale), (weight, weight_scale), output = call.args
-        assert source.shape == (rows, 5120)
-        assert scale.dtype == torch.int16 and scale.stride() == (1, rows)
-        assert weight.shape == (1792, 5120) and weight_scale.stride() == (1, 1792)
-        assert output.dtype == torch.bfloat16 and output.device.type == "meta"
-        assert call.kwargs == {"recipe": (1, 1, 32)}
-    assert [call.args for call in native.set_projection_cache_only.call_args_list] == [(True,), (False,)]
-    assert [call.args for call in native.set_dry_run.call_args_list] == [(True,), (False,)]
+    native.bf16_gemm_nt.side_effect = RuntimeError("native cache miss")
+    monkeypatch.setattr(input_projections, "load_deepgemm", lambda: native)
+    x = torch.empty((2, 5120), dtype=torch.bfloat16)
+    weight = torch.empty((1024, 5120), dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="native cache miss"):
+        input_projections.c2_project(x, weight)
+    native.bf16_gemm_nt.assert_called_once()
