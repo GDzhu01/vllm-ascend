@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
 from vllm_ascend.models.deepseek_v41.input_projections import Q_A_WIDTH, SWA_KV_WIDTH, project_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
@@ -45,6 +45,51 @@ def test_bf16_mega_mhc_shifted_mix():
     expected_mixes = (2 * post_logits.sigmoid(), mixing, pre_logits.sigmoid() + eps)
     for output, expected in zip(outputs[2:], expected_mixes, strict=True):
         torch.testing.assert_close(output.cpu(), expected.expand_as(output), rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("scale_alg", [None, 0, 1], ids=["decode", "prefill-max-exponent", "prefill-ceil"])
+@torch.inference_mode()
+def test_flashmla_qkv_quantizes_live_rows_without_padding(monkeypatch, scale_alg):
+    if not supports_deepgemm_mega_mhc():
+        pytest.skip("Requires Ascend 950 and the optional DeepGEMM-Ascend package")
+
+    from tile_kernels import quant
+
+    generator = torch.Generator().manual_seed(43)
+    rows, hidden, width = 33, 5120, Q_A_WIDTH + SWA_KV_WIDTH
+    x = torch.randn(rows, hidden, generator=generator).bfloat16().npu()
+    padded_x = torch.nn.functional.pad(x, (0, 0, 0, -rows % 32))
+    weight = torch.randn(width, hidden, generator=generator).to(torch.float8_e4m3fn).npu()
+    weight_scale = torch.full((hidden // 64, width), 0x7F7F, dtype=torch.int16, device="npu").T
+
+    tile_cast = quant.per_token_cast
+    casts = []
+
+    def record_cast(source, **kwargs):
+        if scale_alg is None:
+            result = tile_cast(source, **kwargs)
+        else:
+            result = torch_npu.npu_dynamic_mx_quant(source, dst_type=torch.float8_e4m3fn, scale_alg=scale_alg)
+        casts.append(result)
+        return result
+
+    if scale_alg is None:
+        monkeypatch.setattr(quant, "per_token_cast", record_cast)
+    prefill_quantize = record_cast if scale_alg is not None else None
+    expected = project_qkv(padded_x, weight, weight_scale, prefill_quantize=prefill_quantize)
+    actual = project_qkv(x, weight, weight_scale, prefill_quantize=prefill_quantize)
+
+    (padded_fp8, padded_scale), (fp8, scale) = casts
+    assert fp8.shape[0] == scale.shape[0] == rows
+    torch.testing.assert_close(fp8.cpu().view(torch.uint8), padded_fp8[:rows].cpu().view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(
+        scale.cpu().contiguous().view(torch.uint8),
+        padded_scale[:rows].cpu().contiguous().view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    for candidate, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(candidate.cpu(), reference[:rows].cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(("rows", "capture"), [(1, False), (8, True), (24, False), (32, False), (33, False)])

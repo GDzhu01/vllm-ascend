@@ -3,7 +3,6 @@
 """Packed input projections for DeepSeek V4.1 Flash on Ascend 950."""
 
 import torch
-import torch.nn.functional as F
 
 QKV_INPUT_WIDTH = 5120
 Q_A_WIDTH = 1280
@@ -92,32 +91,28 @@ def prepare_flashmla_input_projections(layers):
 
 def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, packed_input=None):
     rows = hidden_states.shape[0]
-    gemm_rows = rows
     if packed_input is not None:
         quantized, scale = packed_input
         packed = (quantized[:rows], scale[:rows])
-    else:
-        gemm_rows = rows + (-rows % MX_GROUP_SIZE)
-        source = F.pad(hidden_states, (0, 0, 0, gemm_rows - rows)) if rows != gemm_rows else hidden_states
-        if prefill_quantize is None:
-            from tile_kernels.quant import per_token_cast  # type: ignore[import-not-found]
+    elif prefill_quantize is None:
+        from tile_kernels.quant import per_token_cast  # type: ignore[import-not-found]
 
-            packed = per_token_cast(
-                source,
-                fmt="e4m3",
-                num_per_channels=MX_GROUP_SIZE,
-                round_sf=True,
-                use_packed_ue8m0=True,
-                use_tma_aligned_col_major_sf=True,
-            )
-        else:
-            # Preserve Prefill's CANN scale selection and only repack its scale layout.
-            quantized, scale = prefill_quantize(source)
-            scale = scale.contiguous().view(torch.uint8).flatten(1).view(torch.int16).T.contiguous().T
-            packed = (quantized, scale)
-    combined = hidden_states.new_empty((gemm_rows, Q_A_WIDTH + SWA_KV_WIDTH))
+        packed = per_token_cast(
+            hidden_states,
+            fmt="e4m3",
+            num_per_channels=MX_GROUP_SIZE,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            use_tma_aligned_col_major_sf=True,
+        )
+    else:
+        # Preserve Prefill's CANN scale selection and only repack its scale layout.
+        quantized, scale = prefill_quantize(hidden_states)
+        scale = scale.contiguous().view(torch.uint8).flatten(1).view(torch.int16).T.contiguous().T
+        packed = (quantized, scale)
+    combined = hidden_states.new_empty((rows, Q_A_WIDTH + SWA_KV_WIDTH))
     load_deepgemm().fp8_fp4_gemm_nt(packed, (weight, weight_scale), combined, recipe=(1, 1, MX_GROUP_SIZE))
-    return combined[:rows].split((Q_A_WIDTH, SWA_KV_WIDTH), dim=-1)
+    return combined.split((Q_A_WIDTH, SWA_KV_WIDTH), dim=-1)
 
 
 def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions, *, packed_input=None):
