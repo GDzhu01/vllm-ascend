@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the complete native FlashMLA attention forward for Ascend 950."""
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
@@ -348,8 +349,21 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
-    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata, *, packed_input=None):
+    def _preprocess(
+        self,
+        attn,
+        hidden_states,
+        local_metadata,
+        global_metadata,
+        *,
+        start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
+        packed_input=None,
+    ):
         """Prepare FlashMLA queries and write their packed KV caches."""
+        if start_swa_cache_write is not None:
+            return super()._preprocess(
+                attn, hidden_states, local_metadata, global_metadata, start_swa_cache_write=start_swa_cache_write
+            )
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
         cos, sin = (
             local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
@@ -369,11 +383,12 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         if fused_qkv is not None:
             q, qr = fused_qkv
         elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr, finish_swa_cache_write = self._multistream_qkv(
-                attn, hidden_states, cos, sin, local_metadata.swa, projected=prefill_qkv
-            )
-            if finish_swa_cache_write is not None:
-                finish_swa_cache_write()
+            if prefill_qkv is None:
+                q, qr, finish_swa_cache_write = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+                if finish_swa_cache_write is not None:
+                    finish_swa_cache_write()
+            else:
+                q, qr = self._multistream_projected_qkv(attn, cos, sin, local_metadata.swa, prefill_qkv)
         else:
             if hidden_states.shape[0]:
                 q_a = attn.wq_a(hidden_states) if prefill_qkv is None else prefill_qkv[0]
@@ -399,9 +414,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
 
-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata, *, projected=None):
-        if projected is None:
-            return super()._multistream_qkv(attn, hidden_states, cos, sin, swa_metadata)
+    def _multistream_projected_qkv(self, attn, cos, sin, swa_metadata, projected):
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
         wq_b = attn.dsa_attn.dsa_attn.impl.cv_wq_b
@@ -425,7 +438,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
-        return q, qr, None
+        return q, qr
 
     def _compress_and_write_caches(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None

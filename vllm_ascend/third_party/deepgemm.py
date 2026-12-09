@@ -30,7 +30,7 @@ def _deepgemm_module_name() -> str | None:
         return None
     spec = find_spec("deep_gemm")
     if spec is not None and spec.origin is not None:
-        if Path(spec.origin).resolve() == Path(package.locate_file("deep_gemm/__init__.py")).resolve():
+        if Path(spec.origin).resolve() == Path(str(package.locate_file("deep_gemm/__init__.py"))).resolve():
             return "deep_gemm"
     return None
 

@@ -43,6 +43,28 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
     project.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("has_weights", "prefills", "eligible"), [(True, 0, True), (True, 1, False), (False, 0, False)]
+)
+def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weights, prefills, eligible):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    swa = SimpleNamespace(num_actual_tokens=7, num_actual_reqs=1, num_reqs=1, num_decodes=1, num_prefills=prefills)
+    monkeypatch.setattr(impl, "_get_layer_metadata", lambda _: SimpleNamespace(swa=swa))
+    monkeypatch.setattr(model, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(model, "get_forward_context", lambda: SimpleNamespace(attn_metadata={}))
+    attn = SimpleNamespace(v41_impl=impl)
+    if has_weights:
+        attn.packed_qkv_weight = torch.empty(0)
+    decoder = object.__new__(model.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(decoder)
+    decoder.use_sequence_parallel = False
+    decoder.prefill_context_parallel_size = 1
+    decoder.self_attn = attn
+
+    x = torch.empty(7, 4, dtype=torch.bfloat16)
+    assert decoder._can_emit_packed_attention_input(x) is eligible
+
+
 @pytest.mark.parametrize("path", ["parent", "parent_callback", "projected"])
 def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, path):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)

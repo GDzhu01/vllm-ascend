@@ -1271,14 +1271,13 @@ class DeepseekV41DecoderLayer(nn.Module):
         if (
             self.use_sequence_parallel
             or self.prefill_context_parallel_size != 1
-            or not getattr(self.self_attn, "flashmla_decode_qkv", False)
+            or x.dtype != torch.bfloat16
+            or not hasattr(self.self_attn, "packed_qkv_weight")
             or not is_forward_context_available()
         ):
             return False
-        from vllm_ascend.models.deepseek_v41.input_projections import DECODE_QKV_MAX_ROWS
-
         context = get_forward_context()
-        if context.attn_metadata is None or not (0 < x.shape[0] <= DECODE_QKV_MAX_ROWS):
+        if context.attn_metadata is None:
             return False
         impl = self.self_attn.v41_impl
         metadata = impl._get_layer_metadata(context.attn_metadata)

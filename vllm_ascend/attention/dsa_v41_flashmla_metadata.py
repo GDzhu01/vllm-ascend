@@ -17,7 +17,7 @@ from vllm_ascend.attention.dsa_v41 import (
     _config_value,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES
-from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch
+from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup, can_batch
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
     build_row_owner,
@@ -25,8 +25,8 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
 )
 
 
-class _FlashMLASWAMetadata:
-    def _build_flashmla_decode_rows(self, req, *, full_graph: bool, swa_groups: list | None = None) -> None:
+class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
+    def _build_flashmla_decode_rows(self, req, *, full_graph: bool, swa_groups: list[SWAGroup] | None = None) -> None:
         req.flashmla_decode_rows = req.flashmla_write_slots = None
         req.flashmla_long_topk = 0
         if (
@@ -63,7 +63,7 @@ class _FlashMLASWAMetadata:
         if prepared is None:
             # Replay reads the same addresses while the builder refreshes the rows each step.
             if not hasattr(self, "_flashmla_swa_rows"):
-                self._flashmla_swa_rows = {}
+                self._flashmla_swa_rows: dict[int, tuple[torch.Tensor, ...]] = {}
                 self._flashmla_write_slots = req.positions.new_empty(self._max_tokens, dtype=torch.int32)
             if width not in self._flashmla_swa_rows:
                 self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
@@ -133,7 +133,7 @@ class FlashMLALongMetadataBuilder(_FlashMLAQueryMetadata, AscendDSAV41AttentionM
         req.flashmla_row_owner = owners
 
 
-class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata, AscendDSAV41MetadataBuilder):
+class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ):

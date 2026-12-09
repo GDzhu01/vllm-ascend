@@ -3,10 +3,14 @@
 
 """Batch canonical decode SWA windows across independent cache groups."""
 
+from typing import Any
+
 import torch
 from vllm.triton_utils import tl, triton
 
 from .decode_metadata import MAX_MAPPING_PROGRAMS, build_swa_rows
+
+SWAGroup = tuple[Any, Any, tuple[torch.Tensor, ...], torch.Tensor]
 
 
 @triton.jit(do_not_specialize=["tokens", "requests"])
@@ -95,8 +99,8 @@ def can_batch(req, builder):
     )
 
 
-def flush_swa_groups(entries):
-    batches = {}
+def flush_swa_groups(entries: list[SWAGroup]) -> None:
+    batches: dict[tuple[object, ...], list[SWAGroup]] = {}
     for builder, req, rows, write in entries:
         key = (
             req.positions.device,
