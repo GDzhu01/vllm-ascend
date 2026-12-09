@@ -388,7 +388,7 @@ def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch):
     metadata = SimpleNamespace(swa=swa, attention=long)
     attn = SimpleNamespace(shared_state=SimpleNamespace(flashmla_decode_long_slots={}))
     kv_cache = torch.empty((1, 128, 1, 288), dtype=torch.uint8)
-    maps = []
+    maps: list[torch.Tensor] = []
 
     def map_rows(*args):
         result = torch.full_like(slots, len(maps))

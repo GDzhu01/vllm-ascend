@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from importlib import import_module
+
 import pytest
 import torch
 import torch_npu
@@ -53,7 +55,7 @@ def test_flashmla_qkv_quantizes_live_rows_without_padding(monkeypatch, scale_alg
     if not supports_deepgemm_mega_mhc():
         pytest.skip("Requires Ascend 950 and the optional DeepGEMM-Ascend package")
 
-    from tile_kernels import quant
+    quant = import_module("tile_kernels.quant")
 
     generator = torch.Generator().manual_seed(43)
     rows, hidden, width = 33, 5120, Q_A_WIDTH + SWA_KV_WIDTH
@@ -98,7 +100,7 @@ def test_mega_mhc_packed_input_feeds_flashmla_qkv(monkeypatch, rows, capture):
     if not supports_deepgemm_mega_mhc():
         pytest.skip("MegaMHC requires Ascend 950 with 32 Cube cores and the optional DeepGEMM-Ascend package")
 
-    from tile_kernels import quant
+    quant = import_module("tile_kernels.quant")
 
     generator = torch.Generator().manual_seed(42)
     routes, hidden = 4, 5120
