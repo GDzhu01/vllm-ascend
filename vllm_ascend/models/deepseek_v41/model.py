@@ -88,7 +88,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc
+from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -1027,14 +1027,17 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         )
         context[self.v41_layer_name] = self
 
-    def forward(self, positions, hidden_states, llama_4_scaling=None):
+    def forward(self, positions, hidden_states, llama_4_scaling=None, *, packed_qkv=None):
         shard_size = getattr(self, "output_token_shard_size", 1)
         if shard_size > 1:
             num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
             output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
         else:
             output = torch.empty_like(hidden_states)
-        torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
+        if packed_qkv is None:
+            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
+        else:
+            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name, *packed_qkv)
         return output
 
     def write_kv(self, hidden_states):
@@ -1055,6 +1058,7 @@ class DecoderMHCState:
     """The previous local layer may prepare this layer's normalized attention input and mixes."""
 
     attention_inputs: tuple[torch.Tensor, MHCMixes] | None = None
+    attention_qkv: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -1242,7 +1246,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
         return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
 
-    def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes):
+    def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
         norm = self.input_layernorm
         # Engram must update the materialized residual before attention.
         if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
@@ -1256,8 +1260,29 @@ class DeepseekV41DecoderLayer(nn.Module):
             base=self.hc_attn_base,
             norm=norm,
         )
-        residual, x, post, comb, pre = mega_mhc(*args)
+        if self._can_emit_packed_attention_input(x):
+            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args)
+            mhc_state.attention_qkv = (activation, scale)
+        else:
+            residual, x, post, comb, pre = mega_mhc(*args)
         return residual, (x, MHCMixes(pre=pre, post=post, comb=comb))
+
+    def _can_emit_packed_attention_input(self, x):
+        if (
+            self.use_sequence_parallel
+            or self.prefill_context_parallel_size != 1
+            or not getattr(self.self_attn, "flashmla_decode_qkv", False)
+            or not is_forward_context_available()
+        ):
+            return False
+        from vllm_ascend.models.deepseek_v41.input_projections import DECODE_QKV_MAX_ROWS
+
+        context = get_forward_context()
+        if context.attn_metadata is None or not (0 < x.shape[0] <= DECODE_QKV_MAX_ROWS):
+            return False
+        impl = self.self_attn.v41_impl
+        metadata = impl._get_layer_metadata(context.attn_metadata)
+        return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and impl._pure_decode(metadata.swa)
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
@@ -1277,19 +1302,24 @@ class DeepseekV41DecoderLayer(nn.Module):
         mhc_state: DecoderMHCState | None = None,
         next_layer: DeepseekV41DecoderLayer | None = None,
     ):
+        packed_qkv = None
         if mhc_state is None or mhc_state.attention_inputs is None:
             x, attn_mixes = self._prepare_attention_input(hidden_states, pre_mix)
         else:
             x, attn_mixes = mhc_state.attention_inputs
             mhc_state.attention_inputs = None
+            packed_qkv, mhc_state.attention_qkv = mhc_state.attention_qkv, None
         if self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        x = self.self_attn(positions, x, llama_4_scaling)
+        if packed_qkv is None:
+            x = self.self_attn(positions, x, llama_4_scaling)
+        else:
+            x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
         if self.use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
         residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids)
         if mhc_state is not None and next_layer is not None:
-            prepared = next_layer._try_fuse_attention_input(x, residual, ffn_mixes)
+            prepared = next_layer._try_fuse_attention_input(x, residual, ffn_mixes, mhc_state)
             if prepared is not None:
                 # Aux heads still read the materialized residual.
                 hidden_states, mhc_state.attention_inputs = prepared

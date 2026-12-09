@@ -249,7 +249,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     def _pure_decode(swa):
         return swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
 
-    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
+    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata, *, packed_input=None):
         from vllm_ascend.models.deepseek_v41.input_projections import project_decode_qkv
 
         if (
@@ -258,7 +258,9 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             and hasattr(attn, "packed_qkv_weight")
             and self._pure_decode(local_metadata.swa)
         ):
-            return project_decode_qkv(self, attn, hidden_states, local_metadata.swa, local_metadata.positions)
+            return project_decode_qkv(
+                self, attn, hidden_states, local_metadata.swa, local_metadata.positions, packed_input=packed_input
+            )
         return None
 
     def _project_prefill_qkv(self, attn, hidden_states, local_metadata):
@@ -346,7 +348,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
-    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
+    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata, *, packed_input=None):
         """Prepare FlashMLA queries and write their packed KV caches."""
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
         cos, sin = (
@@ -354,7 +356,11 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             if hidden_states.shape[0]
             else (None, None)
         )
-        fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata)
+        fused_qkv = (
+            self._fused_qkv(attn, hidden_states, cos, sin, local_metadata)
+            if packed_input is None
+            else self._fused_qkv(attn, hidden_states, cos, sin, local_metadata, packed_input=packed_input)
+        )
         prefill_qkv = (
             self._project_prefill_qkv(attn, hidden_states, local_metadata)
             if fused_qkv is None and hidden_states.shape[0]
@@ -676,7 +682,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             if source is not None:
                 shared.flashmla_prefill_last_group = (source, group_index, group_geometry)
 
-    def forward(self, attn, positions, hidden_states, output=None):
+    def forward(self, attn, positions, hidden_states, output=None, *, packed_input=None):
         if output is None:
             output = torch.empty_like(hidden_states)
         context = get_forward_context()
@@ -698,7 +704,10 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             raise RuntimeError("FlashMLA fused Wo requires decode-only batches on the PD recompute worker")
 
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
-        q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
+        if packed_input is None:
+            q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
+        else:
+            q, indexer = self._preprocess(attn, hidden_states, metadata, metadata, packed_input=packed_input)
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
         if run_attention:
             positions = metadata.positions[:num_tokens]

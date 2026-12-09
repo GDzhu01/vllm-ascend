@@ -76,17 +76,25 @@ def dsa_v41_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    activation: torch.Tensor | None = None,
+    gemm_scale: torch.Tensor | None = None,
 ) -> None:
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
-    attn.v41_impl.forward(attn, None, hidden_states, output)
+    if activation is None:
+        attn.v41_impl.forward(attn, None, hidden_states, output)
+    else:
+        assert gemm_scale is not None
+        attn.v41_impl.forward(attn, None, hidden_states, output, packed_input=(activation, gemm_scale))
 
 
 def dsa_v41_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    activation: torch.Tensor | None = None,
+    gemm_scale: torch.Tensor | None = None,
 ) -> None:
     return None
 
