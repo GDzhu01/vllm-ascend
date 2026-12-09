@@ -1031,6 +1031,9 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
+        # The PD consumer recomputes the last prompt token as decode. A one-token
+        # prompt has no computed prefix, so the upstream tail mask misses it.
+        # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB can handle it.
         if (
             batch_state is not None
             and batch_state.has_prefill
@@ -1038,8 +1041,6 @@ class NPUModelRunner(GPUModelRunner):
             is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
             and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
         ):
-            # The upstream tail mask requires a nonempty prefix. A one-token
-            # prompt's final token also runs as decode on the recompute worker.
             new_tokens = batch_state.num_scheduled_tokens
             if batch_state.num_draft_tokens_np is not None:
                 new_tokens = new_tokens - batch_state.num_draft_tokens_np

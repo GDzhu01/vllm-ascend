@@ -668,6 +668,8 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    # Builders queue compatible SWA groups so one launch can refresh their persistent
+    # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
     if flashmla_swa_groups:
         from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
 
