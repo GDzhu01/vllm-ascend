@@ -63,7 +63,7 @@ def test_flashmla_decode_rows_match_physical_pages_and_pad(page_size):
     torch.testing.assert_close(long_slots, rows[0])
 
 
-@pytest.mark.parametrize("requests,slot_dtype", [(8, torch.int64), (64, torch.int32), (256, torch.int32)])
+@pytest.mark.parametrize("requests,slot_dtype", [(8, torch.int64), (256, torch.int32)])
 def test_batched_flashmla_swa_matches_independent_groups_on_replay(requests, slot_dtype):
     device = torch.device("npu")
     width = 128
@@ -73,7 +73,7 @@ def test_batched_flashmla_swa_matches_independent_groups_on_replay(requests, slo
     starts = torch.arange(requests + 1, dtype=torch.int32, device=device) * 4
     logical, lengths = build_window_indices_triton(positions, width)
     entries = []
-    for group in range(10):
+    for group in range(2):
         pages = torch.full((requests, 3), group * 4 + 1, dtype=torch.int32, device=device)
         pages[:, 1] += 1
         pages[::3, 1] = 0

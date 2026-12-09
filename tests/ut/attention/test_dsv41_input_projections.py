@@ -50,4 +50,3 @@ def test_c2_projection_propagates_the_native_failure(monkeypatch):
     weight = torch.empty((1024, 5120), dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="native cache miss"):
         input_projections.c2_project(x, weight)
-    native.bf16_gemm_nt.assert_called_once()

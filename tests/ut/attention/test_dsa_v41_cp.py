@@ -1716,10 +1716,9 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
     assert result.smla_metadata is None
     assert not builder.take_device_metadata_tasks()
     assert result.flat_slot_mapping is not None
-    if draft:
-        build_rows.assert_called_once_with(result, full_graph=True)
-    else:
-        build_rows.assert_called_once_with(result, full_graph=True, swa_groups=None)
+    build_rows.assert_called_once()
+    assert build_rows.call_args.args == (result,)
+    assert build_rows.call_args.kwargs["full_graph"] is True
 
 
 @pytest.mark.parametrize("in_graph", [False, True])

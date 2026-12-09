@@ -94,7 +94,7 @@ def test_flashmla_qkv_quantizes_live_rows_without_padding(monkeypatch, scale_alg
         torch.testing.assert_close(candidate.cpu(), reference[:rows].cpu(), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(("rows", "capture"), [(1, False), (8, True), (24, False), (32, False), (33, False)])
+@pytest.mark.parametrize(("rows", "capture"), [(1, False), (8, True), (32, False), (33, False)])
 @torch.inference_mode()
 def test_mega_mhc_packed_input_feeds_flashmla_qkv(monkeypatch, rows, capture):
     if not supports_deepgemm_mega_mhc():

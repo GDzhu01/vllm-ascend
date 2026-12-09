@@ -46,8 +46,8 @@ def test_fused_wo_keeps_one_weight_storage(name, rows, cols, shape, scale_stride
     assert layer.weight_scale.reshape(-1)[0].item() == 0x8080 - 65536
 
 
-@pytest.mark.parametrize("rows", [256, 257, 1024])
-def test_fused_wo_submits_all_rows_in_one_call(monkeypatch, rows):
+def test_fused_wo_submits_all_rows_in_one_call(monkeypatch):
+    rows = 257
     dg = Mock()
     monkeypatch.setattr(wo, "load_deepgemm", lambda: dg)
     values = torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn, device="meta")

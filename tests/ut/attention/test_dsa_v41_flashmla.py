@@ -316,8 +316,15 @@ def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
     assert (swa.dtype, swa.head_size, swa.sliding_window) == (torch.uint8, 528, 128)
 
 
-def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
+@pytest.fixture
+def flashmla_decode_impl():
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.flashmla = SimpleNamespace(decode=object())
+    return impl
+
+
+def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch, flashmla_decode_impl):
+    impl = flashmla_decode_impl
     q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
     swa_cache = torch.zeros((4, 128, 1, 528), dtype=torch.uint8)
     long_cache = torch.zeros((4, 64, 1, 288), dtype=torch.uint8)
@@ -363,15 +370,13 @@ def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
 
     monkeypatch.setattr(dsa_v41_flashmla, "build_swa_rows", build_swa_rows)
     monkeypatch.setattr(dsa_v41_flashmla, "map_long_rows", map_long_rows)
-    impl.flashmla = SimpleNamespace(decode=object())
     impl._call_fused = fused
     assert impl._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, None) == (q, None)
     assert calls == [("swa", 1), ("long", 64)]
 
 
-def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch):
-    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
-    impl.flashmla = SimpleNamespace(decode=object())
+def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch, flashmla_decode_impl):
+    impl = flashmla_decode_impl
     impl.role = SimpleNamespace(index_source_layer=4, is_index_source=True)
     q = torch.zeros((1, 1, 1))
     positions = torch.tensor([7], dtype=torch.int32)
@@ -414,9 +419,8 @@ def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch):
     assert len(maps) == 4
 
 
-def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch):
-    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
-    impl.flashmla = SimpleNamespace(decode=object())
+def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch, flashmla_decode_impl):
+    impl = flashmla_decode_impl
     q = torch.zeros((2, 1, 1))
     slots = torch.tensor([[129], [-1]], dtype=torch.int32)
     positions = torch.tensor([1, 0], dtype=torch.int32)

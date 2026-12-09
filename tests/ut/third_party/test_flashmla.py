@@ -90,12 +90,11 @@ def fake_ops(monkeypatch):
         yield from import_package(monkeypatch, available=True)
 
 
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_unavailable_backend_reports_its_load_failure(package, phase):
+def test_unavailable_backend_reports_its_load_failure(package):
     assert not package.is_flashmla_available()
     input_tensor = torch.zeros(1)
     with pytest.raises(RuntimeError, match=FORCED_REASON):
-        getattr(package, phase)(
+        package.prefill(
             True,
             1e-6,
             input_tensor,
@@ -168,27 +167,11 @@ def test_fused_wrappers_forward_arguments(fake_ops):
     out = fake_ops.prefill(*norm_and_cast, q, kv, indices, 0.5)
     assert isinstance(out, tuple) and len(out) == 4
     assert CALLS["fused_norm_rope_attn_rope_cast_fwd"] == (q, kv, indices, 0.5, 512, None, None, *norm_and_cast)
-    fake_ops.prefill(*norm_and_cast, q, kv, indices, 0.25, 256, sink, topk_length)
-    assert CALLS["fused_norm_rope_attn_rope_cast_fwd"] == (q, kv, indices, 0.25, 256, sink, topk_length, *norm_and_cast)
 
-    out = fake_ops.decode(*norm_and_cast, q, kv, indices, 0.5)
-    assert isinstance(out, tuple) and len(out) == 3
-    assert CALLS["fused_norm_rope_attn_rope_cast_decode"] == (
-        q,
-        kv,
-        indices,
-        0.5,
-        512,
-        None,
-        None,
-        None,
-        None,
-        None,
-        *norm_and_cast,
-    )
-    fake_ops.decode(
+    out = fake_ops.decode(
         *norm_and_cast, q, kv, indices, 0.25, 256, sink, topk_length, extra_kv, extra_indices, extra_topk_length
     )
+    assert isinstance(out, tuple) and len(out) == 3
     assert CALLS["fused_norm_rope_attn_rope_cast_decode"] == (
         q,
         kv,

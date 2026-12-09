@@ -1544,7 +1544,17 @@ class NPUModelRunner(GPUModelRunner):
             return False
 
         if is_deepseek_v41(self.model_config.hf_config):
-            return True
+            spec = self.speculative_config
+            # Mixed colocated batches build FlashMLA Prefill gather ranges
+            # on the host, including decode rows after draft rejection.
+            return not (
+                getattr(getattr(self.vllm_config, "attention_config", None), "backend", None)
+                is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+                and spec is not None
+                and spec.method == "dspark"
+                and self.vllm_config.scheduler_config.async_scheduling
+                and self.vllm_config.kv_transfer_config is None
+            )
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:
